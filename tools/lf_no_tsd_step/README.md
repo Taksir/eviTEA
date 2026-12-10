@@ -14,7 +14,7 @@ Scripts written to the analysis freeze v4 PRE-FREEZE file (sections 4 to 10 and 
 | `score_arms.py` | Arms, reference lines, one-to-one scoring, paired block bootstrap, tiers (sections 5, 10 and 11). Writes `arm_scores.tsv`, `pair_diffs.tsv`, `units.json`. |
 | `mde_sim.py` | Smallest detectable F1 difference (section 11, table T13), labels only. |
 | `environment_lock.txt` | Pinned and still-to-record versions (section 15). |
-| `tests/` | 80 unit tests on small made-up inputs (`PYTHONPATH=<repo>/src python3 -m pytest tools/lf_no_tsd_step/tests`). |
+| `tests/` | 82 unit tests on small made-up inputs (`PYTHONPATH=<repo>/src python3 -m pytest tools/lf_no_tsd_step/tests`). |
 | `fly_scope_rows.py` | Text-only helper. Writes the fly manifest rows with per-strain scope (GIM-024 and MUN-009 on 2L and 2R, SLA-001 and JUT-011 on all five arms). Computes nothing else. |
 | `diag_c22.py` | Diagnostic for the C22 control: members, pairs and c under five readings for named clusters. Computes only those clusters. |
 | `feature_job.sbatch` | Template for the feature job. Not submitted. |
