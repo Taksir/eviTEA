@@ -137,3 +137,64 @@ def test_manifest_rejects_two_values(tmp_path):
     m.write_text("species\tsample\trun\treference\tplaces\tsegments\tfamily_table\nA\ts\tr1\ta.fa\tp\ts\tf\nA\ts\tr2\tb.fa\tp\ts\tf\n")
     with pytest.raises(ValueError):
         B.read_manifest(str(m))
+
+
+def _manifest(tmp_path, rows):
+    cols = ["species", "sample", "run", "reference", "places", "segments", "family_table", "scope_include", "scope_mask", "scope_contigs"]
+    p = tmp_path / "m.tsv"
+    p.write_text("\t".join(cols) + "\n" + "".join("\t".join(r.get(c, "") for c in cols) + "\n" for r in rows))
+    return str(p)
+
+
+def _row(run, **kw):
+    return dict(species="Fly", sample=run, run=run, reference="ref.fa", places="p", segments="s", family_table="f", **kw)
+
+
+def test_manifest_scope_per_run_and_old_behavior(tmp_path):
+    # old behaviour: the scope is given on one row, every run of the species takes it
+    man = B.read_manifest(_manifest(tmp_path, [_row("A", scope_include="euchr.bed"), _row("B"), _row("C", scope_include="euchr.bed")]))
+    assert {r["run"]: r["scope_include"] for r in man["Fly"]["runs"]} == {k: str(tmp_path / "euchr.bed") for k in "ABC"}
+    # no scope anywhere
+    man = B.read_manifest(_manifest(tmp_path, [_row("A"), _row("B")]))
+    assert all(r["scope_include"] == "" for r in man["Fly"]["runs"])
+    # one scope file per strain
+    man = B.read_manifest(_manifest(tmp_path, [_row("A", scope_include="a.bed"), _row("B", scope_include="b.bed"), _row("C", scope_include="-")]))
+    assert [r["scope_include"] for r in man["Fly"]["runs"]] == [str(tmp_path / "a.bed"), str(tmp_path / "b.bed"), ""]
+    # two different files and an empty cell: no guess
+    with pytest.raises(ValueError):
+        B.read_manifest(_manifest(tmp_path, [_row("A", scope_include="a.bed"), _row("B", scope_include="b.bed"), _row("C")]))
+    with pytest.raises(ValueError):
+        B.read_manifest(_manifest(tmp_path, [_row("A"), _row("A")]))
+
+
+def test_per_run_scope_changes_gate_rows(tmp_path):
+    """Two runs of one species with the same kind of gate row. Run R1 is scored on chr1 only, run R2 on chr1 and chr2."""
+    from conftest import write_tsv, PLACE_COLS, FAM_COLS
+    w = build_world(tmp_path / "w")
+    d = w["dir"]
+    # second run R2: copy of the places, segments and family table, with another run name
+    for f in ("places.tsv", "segs.fa", "family.tsv"):
+        (d / f"r2_{f}").write_text((d / f).read_text())
+    (d / "mask.bed").write_text("")                                  # no mask for this test
+    (d / "chr1.txt").write_text("chr1\n")
+    (d / "chr12.txt").write_text("chr1\nchr2\n")
+    rows = open(d / "manifest.tsv").read().rstrip("\n").split("\n")
+    head = rows[0].split("\t")
+    base = dict(zip(head, rows[1].split("\t")))
+    r1 = dict(base, run="R1", scope_mask="", scope_contigs="chr1.txt")
+    r2 = dict(base, run="R2", sample="S1", places="r2_places.tsv", segments="r2_segs.fa", family_table="r2_family.tsv",
+              scope_mask="", scope_contigs="chr12.txt")
+    # sample names must differ so that the keys stay unique
+    r2["sample"] = "S2"
+    write_tsv(d / "manifest2.tsv", head, [r1, r2])
+    out = tmp_path / "out"
+    assert B.main(["--manifest", str(d / "manifest2.tsv"), "--out", str(out)]) == 0
+    qc = json.loads((out / "A_thaliana.qc.json").read_text())
+    # set (a) check=1 rows: chr1:1000 (in scope in both runs) and chr2:3000 (in scope only in R2)
+    assert qc["gate_rows_by_run"] == {"R1": 1, "R2": 2}
+    # one scope for the species gives the old answer for both runs
+    r1b, r2b = dict(r1, scope_contigs="chr1.txt"), dict(r2, scope_contigs="")
+    write_tsv(d / "manifest3.tsv", head, [r1b, r2b])
+    out3 = tmp_path / "out3"
+    assert B.main(["--manifest", str(d / "manifest3.tsv"), "--out", str(out3)]) == 0
+    assert json.loads((out3 / "A_thaliana.qc.json").read_text())["gate_rows_by_run"] == {"R1": 1, "R2": 1}

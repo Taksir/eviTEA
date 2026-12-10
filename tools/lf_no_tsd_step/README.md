@@ -8,7 +8,8 @@ Scripts written to the analysis freeze v4 PRE-FREEZE file (sections 4 to 10 and 
 | `build_features.py` | The Sycamore feature job. One row per site, 54 features, set (a) or (b), check, scope, label level. Writes `<species>.features.parquet`, `<species>.rows.tsv.gz`, `<species>.qc.json`. |
 | `make_folds.py` | Split A, split B, leave-one-species-out and final folds, plus inner folds, from the row tables. |
 | `hand_rule.py` | The hand rule of section 7: admit mask, threshold grids, the fit with the tie-break. The objective J of section 9 is passed in (it lives in `objective.py`, not in this thread). |
-| `tests/` | 31 unit tests on small made-up inputs (`PYTHONPATH=<repo>/src python3 -m pytest tools/lf_no_tsd_step/tests`). |
+| `tests/` | 35 unit tests on small made-up inputs (`PYTHONPATH=<repo>/src python3 -m pytest tools/lf_no_tsd_step/tests`). |
+| `diag_c22.py` | Diagnostic for the C22 control: members, pairs and c under five readings for named clusters. Computes only those clusters. |
 | `feature_job.sbatch` | Template for the feature job. Not submitted. |
 | `SCRIPT_HASHES.sha256` | sha256 of each script, for section 15. |
 
@@ -18,7 +19,9 @@ Scripts written to the analysis freeze v4 PRE-FREEZE file (sections 4 to 10 and 
 ## Manifest of the feature job
 
 A TSV with one row per run. Paths are absolute or relative to the manifest. A species-level path (`reference`, `truth`, `assembly`,
-`scope_include`, `scope_mask`, `scope_contigs`, `setb_check`) is given on one row of the species, or repeated on every row (same value).
+`setb_check`) is given on one row of the species, or repeated on every row (same value). The three scope columns are read per run (a strain can
+have its own scope): a run with an empty cell takes the species' value when all non-empty cells of the species agree (the first behaviour); with
+several different values an empty cell is an error; `-` means "no scope file" for that run. The QC file lists `gate_rows_by_run`.
 
 | Column | Meaning |
 |---|---|

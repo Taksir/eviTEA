@@ -50,12 +50,18 @@ SITE_FEATURE_SET = set(L.SITE_FEATURES)
 # ------------------------------------------------------------------------------------------------ manifest
 MANIFEST_COLUMNS = ["species", "sample", "run", "reference", "places", "segments", "second_places", "second_segments", "family_table",
                     "truth", "assembly", "scope_include", "scope_mask", "scope_contigs", "setb_check"]
-SPECIES_LEVEL = ["reference", "truth", "assembly", "scope_include", "scope_mask", "scope_contigs", "setb_check"]
+SPECIES_LEVEL = ["reference", "truth", "assembly", "setb_check"]
+SCOPE_COLUMNS = ["scope_include", "scope_mask", "scope_contigs"]     # one value per run; see read_manifest
 
 
 def read_manifest(path: str) -> dict[str, dict]:
     """species -> {'runs': [run dicts], <species-level paths>}. Relative paths are read against the manifest folder. An empty cell
-    means "none". A species-level path is given on the first row of the species or repeated (it must then agree)."""
+    means "none". A species-level path (reference, truth, assembly, setb_check) is given on the first row of the species or repeated
+    (it must then agree).
+
+    The three scope columns are read per run (a strain can have its own scope). A run with an empty scope cell takes the value of the
+    species when all the non-empty cells of the species agree (the earlier behaviour, one value for the species). When the species has
+    several different values, an empty cell is an error. A cell with ``-`` means "no scope file" for that run."""
     base = Path(path).resolve().parent
     out: dict[str, dict] = {}
     with open(path, encoding="utf-8") as fh:
@@ -72,7 +78,7 @@ def read_manifest(path: str) -> dict[str, dict]:
                 r.setdefault(k, "")
             for k in ("reference", "places", "segments", "second_places", "second_segments", "family_table", "truth", "assembly",
                       "scope_include", "scope_mask", "scope_contigs", "setb_check"):
-                if r[k] and not os.path.isabs(r[k]):
+                if r[k] and r[k] != "-" and not os.path.isabs(r[k]):
                     r[k] = str(base / r[k])
             sp = out.setdefault(r["species"], {"runs": []})
             for k in SPECIES_LEVEL:
@@ -81,6 +87,20 @@ def read_manifest(path: str) -> dict[str, dict]:
                         raise ValueError(f"{r['species']}: two different values for {k}")
                     sp[k] = r[k]
             sp["runs"].append(r)
+    for species, sp in out.items():
+        names = [r["run"] for r in sp["runs"]]
+        if len(set(names)) != len(names):
+            raise ValueError(f"{species}: a run name is used twice")
+        for k in SCOPE_COLUMNS:
+            vals = {r[k] for r in sp["runs"] if r[k] and r[k] != "-"}
+            for r in sp["runs"]:
+                if r[k] == "-":
+                    r[k] = ""
+                elif not r[k]:
+                    if len(vals) > 1:
+                        raise ValueError(f"{species}: run {r['run']} has no {k} but the species has {len(vals)} different ones; "
+                                         f"give one per run or '-' for none")
+                    r[k] = next(iter(vals), "")
     return out
 
 
@@ -481,13 +501,24 @@ def process_species(species: str, cfg: dict, out: Path, workers: int, log) -> di
     log(f"{species}: reference {len(refs)} contigs, {sum(map(len, refs.values())):,} bp")
     truth = read_sites(cfg["truth"]) if cfg.get("truth") else {}
     asm = read_sites(cfg["assembly"]) if cfg.get("assembly") else {}
-    scope = dict(contigs=None, include=None, mask=None)
-    if cfg.get("scope_contigs"):
-        scope["contigs"] = {ln.strip() for ln in open(cfg["scope_contigs"]) if ln.strip()}
-    if cfg.get("scope_include"):
-        scope["include"] = L.read_bed(cfg["scope_include"])
-    if cfg.get("scope_mask"):
-        scope["mask"] = L.read_bed(cfg["scope_mask"])
+    scope_cache: dict[tuple, dict] = {}
+    scope_of: dict[str, dict] = {}                       # run -> scope, read once per distinct set of files
+
+    def scope_for(run: dict) -> dict:
+        key = tuple(run.get(k, "") for k in SCOPE_COLUMNS)
+        if key not in scope_cache:
+            sc = dict(contigs=None, include=None, mask=None)
+            if key[2]:
+                sc["contigs"] = {ln.strip() for ln in open(key[2]) if ln.strip()}
+            if key[0]:
+                sc["include"] = L.read_bed(key[0])
+            if key[1]:
+                sc["mask"] = L.read_bed(key[1])
+            scope_cache[key] = sc
+        return scope_cache[key]
+
+    for run in cfg["runs"]:
+        scope_of[run["run"]] = scope_for(run)
     setb = {}
     if cfg.get("setb_check"):
         for r in L.read_places(cfg["setb_check"]):
@@ -541,7 +572,7 @@ def process_species(species: str, cfg: dict, out: Path, workers: int, log) -> di
             chk = L.fnum(setb.get((m.sample, m.scan, m.chrom, str(m.bL), m.cluster)))
         else:
             chk = NAN
-        sc = in_scope(scope, m.chrom, m.bL)
+        sc = in_scope(scope_of[m.run], m.chrom, m.bL)
         lab = label_levels(m, truth.get(m.sample), asm.get(m.sample))
         meta.update(set=sset, check=chk, in_scope=int(sc), gate=int(sset == "a" and chk == 1.0 and sc), n_members=len(clusters[m.uid]),
                     row_id="|".join(map(str, m.key)), **lab)
@@ -591,6 +622,7 @@ def qc_report(species, rows, c_diff, cres, t0) -> dict:
         set_a=cnt(lambda m: m["set"] == "a"), set_b=cnt(lambda m: m["set"] == "b"),
         set_a_check1=cnt(lambda m: m["set"] == "a" and m["check"] == 1.0), set_a_out_of_scope=cnt(lambda m: m["set"] == "a" and not m["in_scope"]),
         gate_rows=len(gate),
+        gate_rows_by_run=dict(sorted(Counter(m["run"] for m in gate).items())),
         gate_levels=dict(Counter(m["level"] for m in gate)),
         set_b_check1_in_scope=cnt(lambda m: m["set"] == "b" and m["check"] == 1.0 and m["in_scope"]),
         set_b_check_missing=cnt(lambda m: m["set"] == "b" and (isinstance(m["check"], float) and math.isnan(m["check"]))),
