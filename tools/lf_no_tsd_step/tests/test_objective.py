@@ -230,3 +230,49 @@ def test_environment_check_refuses_other_version(monkeypatch):
     with pytest.raises(RuntimeError):
         O.check_environment(("lightgbm",))
     assert O.check_environment(("torch",))["torch"] == "2.15.0+cpu"
+
+
+def test_match_reads_a_call_interval_and_a_point_the_same_way():
+    import lf_common as L
+    sites = [("chr2R", 8_292_345, 8_292_345)]
+    assert O.match_one_to_one([("chr2R", 8_290_816)], sites)[0] == []                                  # point bL: 1,529 bp away
+    assert O.match_one_to_one([("chr2R", 8_290_816, 8_292_350)], sites) == ([(0, 0)], 0)               # GIM-024 chr2R call: overlaps the site
+    assert O.match_one_to_one([("chr2R", 8_291_000, 8_291_000)], sites)[0] == []
+    assert O.match_one_to_one([("chr2R", 8_291_000, 8_291_845)], sites)[0] == [(0, 0)]                 # gap 500: still a pair
+    assert O.match_one_to_one([("chr2R", 8_291_000, 8_291_844)], sites)[0] == []                       # gap 501
+    assert O.match_one_to_one([("chr2R", 8_292_846, 8_295_000)], sites)[0] == []                       # right side, gap 501
+    assert O.match_one_to_one([("chr2R", 8_292_845, 8_295_000)], sites) == ([(0, 0)], 500)
+    assert O.match_one_to_one([("chr2L", 8_290_816, 8_292_350)], sites)[0] == []                       # other chromosome
+    # a point is the interval [x, x]: both readings agree on random data, and the brute force agrees with the interval reading
+    rng = random.Random(5)
+    for _ in range(40):
+        pts = [("c", rng.randint(0, 3000)) for _ in range(rng.randint(1, 5))]
+        iv = [("c", x, x) for _, x in pts]
+        st = [("c", a, a + rng.randint(0, 200)) for a in (rng.randint(0, 3000) for _ in range(rng.randint(1, 5)))]
+        assert O.match_one_to_one(pts, st, tol=300) == O.match_one_to_one(iv, st, tol=300)
+    assert L.call_span(5, "9") == (5, 9) and L.call_span(9, 5) == (5, 9) and L.call_span(9, "5") == (5, 9)
+    assert L.call_span(7, "") == (7, 7) and L.call_span(7, None) == (7, 7) and L.call_span(7, -1) == (7, 7) and L.call_span(7, "-1") == (7, 7)
+    assert L.interval_gap(0, 10, 5, 8) == 0 and L.interval_gap(0, 10, 15, 20) == 5 and L.interval_gap(30, 40, 15, 20) == 10
+
+
+def test_species_constants_read_fly_calls_as_intervals():
+    layer = [dict(layer_rows(n=1, species="D. melanogaster", sample="GIM-024", chrom="chr2R")[0], bL=8_290_816, bR="8292350", cluster="38"),
+             dict(layer_rows(n=1, species="Mouse", sample="M1", chrom="chr2R")[0], bL=8_290_816, bR="8292350", cluster="38")]
+    truth = (truth_rows([("truth_424", 8_292_345, False)], sample="GIM-024", species="D. melanogaster", chrom="chr2R")
+             + truth_rows([("m1", 8_292_345, False)], sample="M1", species="Mouse", chrom="chr2R"))
+    c = O.species_constants(layer, truth)
+    assert c["D. melanogaster"] == dict(TP0=1, calls0=1, T=1, TP0_called_flag=0)
+    assert c["Mouse"] == dict(TP0=0, calls0=1, T=1, TP0_called_flag=0)                                   # other species keep the point bL
+
+
+def test_environment_report_finds_blastn_by_path(tmp_path, monkeypatch):
+    exe = tmp_path / "blastn"
+    exe.write_text("#!/bin/sh\necho 'blastn: 2.17.0+'\n")
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", "/nonexistent")
+    monkeypatch.setattr(O, "BLASTN_PATH", str(exe))
+    rep = O.environment_report()
+    assert rep["blastn"] == "blastn: 2.17.0+" and rep["blastn_path"] == str(exe)
+    monkeypatch.setattr(O, "BLASTN_PATH", str(tmp_path / "none"))
+    rep = O.environment_report()
+    assert rep["blastn"] is None and rep["blastn_path"] is None

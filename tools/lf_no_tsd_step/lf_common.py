@@ -192,6 +192,30 @@ def interval_distance(x: int, start: int, end: int) -> int:
     return start - x if x < start else x - end
 
 
+# Species whose calls are matched as the interval [min(bL, bR), max(bL, bR)] (the G3 fly scorer reads a call as its own [start, end]).
+# Other species keep the point bL. The prefixes are the ones of ``score_arms.SPECIES_PRESET`` for fly.
+CALL_INTERVAL_SPECIES = ("d. mel", "drosophila")
+
+
+def call_interval_species(species: str) -> bool:
+    return str(species).lower().startswith(CALL_INTERVAL_SPECIES)
+
+
+def call_span(bL, bR=None) -> tuple[int, int]:
+    """Interval [min(bL, bR), max(bL, bR)] of a call. bR may be text, empty, None or negative (= missing): then the call is the point bL."""
+    lo = int(bL)
+    b = bR if isinstance(bR, (int, float)) and not isinstance(bR, bool) else fint(bR)
+    if b is None or b < 0:
+        return lo, lo
+    b = int(b)
+    return min(lo, b), max(lo, b)
+
+
+def interval_gap(lo: int, hi: int, start: int, end: int) -> int:
+    """Gap in bp between the closed intervals [lo, hi] and [start, end] (0 when they overlap)."""
+    return max(0, start - hi, lo - end)
+
+
 # ---------------------------------------------------------------------------------------------- random pairs
 def stable_rng(uid: str, stream: str = "", seed: int = SEED_PAIRS) -> np.random.Generator:
     """A generator that depends only on the seed, the cluster id and the stream name (never on the processing order)."""

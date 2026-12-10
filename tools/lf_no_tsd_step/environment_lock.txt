@@ -2,18 +2,19 @@
 # Pins the scripts check at run time: lightgbm and torch (objective.check_environment stops on another version; the local tag "+cpu" is ignored).
 # Everything else is recorded in environment_at_run.json by every run (objective.environment_report) and by `python3 objective.py env`.
 #
-# FILLED IN (stated in the freeze, section 8 and section 15):
+# All lines are filled in.
 lightgbm==4.7.0
-torch==2.15.0          # CPU build; 4 threads; deterministic algorithms on
+torch==2.15.0          # 2.15.0+cpu build (the local tag is ignored); 4 threads; deterministic algorithms on
 pyarrow==23.0.1        # Sycamore: in code/pydeps (not on the default path)
 #
-# NOT KNOWN TO THE THREAD THAT WROTE THIS FILE (no access to Sycamore or Longleaf). The orchestrator replaces each line below with the value
-# printed by `python3 tools/lf_no_tsd_step/objective.py env` on Sycamore, and then hashes this file for section 15.
-python==RECORD_ON_SYCAMORE
-numpy==RECORD_ON_SYCAMORE
-scipy==RECORD_ON_SYCAMORE_OR_UNUSED     # not needed by the scripts; only the tests compare the matcher with scipy when it exists
-parasail==RECORD_ON_SYCAMORE            # the version of the feature job; 1.3.4 was used in the cloud tests
-blastn==RECORD_ON_SYCAMORE              # organelle check, section 13.2
+# Values recorded on Sycamore (K1/K1b/K2 runs, orchestrator handoff v5) and the packages added for the LightGBM and CNN arms:
+python==3.14.4
+numpy==2.5.3
+scipy==1.18.1                           # not needed by the scripts; only the tests compare the matcher with scipy when it exists
+narwhals==2.31.0                        # in code/pydeps_ml (LightGBM dependency)
+parasail==1.3.4                         # the version of the feature job
+blastn==2.17.0+                         # organelle check, section 13.2; called by full path (objective.BLASTN_PATH, also found by `objective.py env`)
+blastn_path==/work/users/t/a/taksir/mousevita/envs/asm/bin/blastn      # Taksir's conda env, read only, outside the project folder
 #
 # Versions used for the unit tests in the cloud (not the freeze environment): python 3.13, lightgbm 4.7.0, torch 2.15.0+cu132 (the CPU wheel
 # index was blocked from there), pyarrow 26.0.1, parasail 1.3.4.

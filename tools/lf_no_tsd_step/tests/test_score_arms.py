@@ -1,4 +1,6 @@
 import json
+import random
+
 import numpy as np
 import pytest
 
@@ -326,3 +328,91 @@ def test_truth_pad_and_call_pad_in_matching():
     assert S.PRESETS["fly"]["truth_pad"] == 1 and all(S.PRESETS[k].get("truth_pad", 0) == 0 for k in S.PRESETS if k != "fly")
     u = S.Unit("u", "SP", layer, truth, {"S1"}, [], truth_pad=1)
     assert u.sites["S1"][0][1:] == (500_000 - 501, 500_000 - 501)                  # the stored site and its block are not changed
+
+
+# ------------------------------------------------------------------------------------------------ fly call interval, ath_chrom draw
+def gim024_world(species="D. melanogaster"):
+    """The GIM-024 chr2R case of job K2b: call bL 8,290,816, bR 8,292,350; ground-truth site truth_424 at 8,292,345."""
+    layer = [dict(run="R1", sample="GIM-024", species=species, scan="first", chrom="chr2R", bL=8_290_816, bR="8292350", tsd="", cluster="38",
+                  status="ADDED", e="0.05", e_f=0.05, in_scope=1),
+             dict(run="R1", sample="GIM-024", species=species, scan="first", chrom="chr2R", bL=9_000_000, bR="", tsd="", cluster="39",
+                  status="ADDED", e="0.05", e_f=0.05, in_scope=1)]
+    truth = [dict(sample="GIM-024", species=species, chrom="chr2R", start=8_292_345, end=8_292_345, site_id="truth_424",
+                  **{"class": "DNA/hAT"}, called="0", in_scope=1)]
+    return layer, truth
+
+
+def test_fly_call_is_the_interval_between_bl_and_br():
+    layer, truth = gim024_world()
+    u = S.Unit("u", "D. melanogaster", layer, truth, {"GIM-024"}, [], call_interval=1)
+    assert u.base["GIM-024"] == [("chr2R", 8_290_816, 8_292_350), ("chr2R", 9_000_000, 9_000_000)]    # bR missing: the point bL
+    c = u.count([])
+    assert (c["tp"], c["calls"]) == (1, 2)                                                       # truth_424 is matched (gap 0)
+    assert c["un_pts"] == [("GIM-024", "chr2R", 9_000_000)]
+    assert c["tp_pts"] == [("GIM-024", "chr2R", 8_292_345)]                                      # the site stays in the block of its start
+    p = S.Unit("u", "D. melanogaster", layer, truth, {"GIM-024"}, [], call_interval=0)
+    assert p.count([])["tp"] == 0                                                                # the point bL is 1,529 bp from the site
+    q = S.Unit("u", "D. melanogaster", layer, truth, {"GIM-024"}, [], call_interval=0, call_pad=1)
+    assert q.count([])["tp"] == 0                                                                # the 1 bp pad does not help (K2 result)
+
+
+def test_fly_interval_when_br_is_left_of_bl_or_negative():
+    layer, truth = gim024_world()
+    layer[0]["bL"], layer[0]["bR"] = 8_292_350, "8290816"                                       # swapped: min and max
+    u = S.Unit("u", "D. melanogaster", layer, truth, {"GIM-024"}, [], call_interval=1)
+    assert u.base["GIM-024"][0] == ("chr2R", 8_290_816, 8_292_350) and u.count([])["tp"] == 1
+    layer[0]["bR"] = "-1"                                                                       # feature rows write bR = -1 for none
+    u = S.Unit("u", "D. melanogaster", layer, truth, {"GIM-024"}, [], call_interval=1)
+    assert u.base["GIM-024"][0] == ("chr2R", 8_292_350, 8_292_350)
+    extra = [dict(sample="GIM-024", chrom="chr2R", bL=8_290_816, bR=8_292_350)]                  # an admitted row is read the same way
+    base = S.Unit("u", "D. melanogaster", [], truth, {"GIM-024"}, [], call_interval=1)
+    assert base.count(extra)["tp"] == 1
+    base0 = S.Unit("u", "D. melanogaster", [], truth, {"GIM-024"}, [], call_interval=0)
+    assert base0.count(extra)["tp"] == 0
+
+
+def test_only_fly_reads_calls_as_intervals():
+    import lf_common as L
+    assert S.PRESETS["fly"]["call_interval"] is True
+    assert all(not S.PRESETS[k].get("call_interval") for k in S.PRESETS if k != "fly")
+    assert L.call_interval_species("D. melanogaster") and L.call_interval_species("Drosophila melanogaster")
+    assert not any(L.call_interval_species(x) for x in ("Mouse", "M. musculus", "S. cerevisiae", "A. thaliana", "Z. tritici"))
+    assert all(S.preset_for(x) != "fly" for x in ("Mouse", "S. cerevisiae", "A. thaliana", "Z. tritici"))
+    # the species name picks the reading in the same way in both modules
+    layer, truth = gim024_world(species="Mouse")
+    assert O.species_constants([dict(r, in_scope=1) for r in layer], truth)["Mouse"]["TP0"] == 0
+    layer, truth = gim024_world(species="D. melanogaster")
+    assert O.species_constants(layer, truth)["D. melanogaster"] == dict(TP0=1, calls0=2, T=1, TP0_called_flag=0)
+
+
+def test_pads_reach_the_units():
+    layer, truth, rows, sizes, ctx = world()
+    roles = [dict(outer="splitA", fold="c1", row_id=r["row_id"], species="SP", sample="S1", role="test", inner_fold="") for r in rows[:8]]
+    u = S.build_units(rows, layer, truth, roles, {"splitA"}, {"splitA"}, full=True, pads=lambda sp: dict(call_interval=1, truth_pad=0))
+    assert len(u) == 2 and all(x[0].call_interval == 1 for x in u)
+    u = S.build_units(rows, layer, truth, roles, {"splitA"}, {"splitA"}, full=False)
+    assert u[0][0].call_interval == 0
+
+
+def test_ath_chrom_draw_is_the_g3_random_stream():
+    layer, truth, sizes = spread_world(chroms=("chr1", "chr2", "chr3", "chr4", "chr5"))
+    u = S.Unit("u", "SP", layer, truth, {"S1"}, [])
+    b = S.Blocks(u, S.PRESETS["ath_chrom"], sizes, [])
+    assert b.n == 5 and b.keys == [("", f"chr{i}", 0) for i in range(1, 6)]
+    W = b.draws(5000, 20261028)
+    rng = random.Random(20261028)                                                                # score_ath.py lines 87 to 90
+    CH = list(range(5))
+    ref = np.zeros((5000, 5))
+    for d in range(5000):
+        for c in [rng.choice(CH) for _ in CH]:                                                   # d = [rng.choice(CH) for _ in CH]
+            ref[d, c] += 1
+    assert np.array_equal(W, ref) and (W.sum(1) == 5).all()
+    cnt = np.random.default_rng(3).integers(0, 9, size=(5, 3)).astype(float)
+    rng = random.Random(20261028)
+    for d in range(20):                                                                          # sums over the drawn chromosomes, as in G3
+        pick = [rng.choice(CH) for _ in CH]
+        assert np.array_equal(W[d] @ cnt, cnt[pick].sum(0))
+    sr, pr = S.score_unit(u, two_arms(u), ["ath_chrom"], sizes, [], draws_override=300)
+    assert {r["blocks"] for r in sr} == {5}
+    assert S.PRESETS["ath"]["draw"] == "multinomial" and not S.PRESETS["ath"].get("stream_order")      # the main ath draw is unchanged
+    assert S.PRESETS["yeast"]["stream_order"] and S.PRESETS["yeast"]["draw"] == "pyrandom"             # yeast keeps its per-strain loops

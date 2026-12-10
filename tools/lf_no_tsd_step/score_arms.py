@@ -23,7 +23,8 @@ The ``final`` split is not scored (its rows are training rows).
 
 Bootstrap (section 11). Matching: interval distance <= 500 bp, most matches first, least total distance (``objective.match_one_to_one``)
 within one sample. A ground-truth site goes in the block of its start. A matched call goes with its site. An unmatched call goes in the
-block of its midpoint, which is bL (a call is the interval [bL, bL + 1)). F1 of a draw = 2 TP / (calls + sites) over the weighted blocks.
+block of its midpoint (for a point call this is bL; for a fly call, which is read as the interval [min(bL, bR), max(bL, bR)], the midpoint of
+that interval, as the G3 fly scorer does). F1 of a draw = 2 TP / (calls + sites) over the weighted blocks.
 Every arm of a unit uses the same draw (paired). Tier: Higher when the lower bound is above 0, Lower when the upper bound is below 0,
 else Comparable.
 
@@ -39,7 +40,8 @@ The universe, the draw and the CI points follow the G3 scorer of the species (``
                                                       (score_three_tools_chrblock.py line 122)
     yeast   strain x chromosome, every scored one     random.Random(20261111); see "Yeast stream" below          sorted v[int(.025 n)], v[int(.975 n) - 1]
                                                       (score_yeast_553_rerun.py lines 81 to 110)
-    ath_chrom  one block per chromosome               unchanged from the first version (multinomial)             np.percentile
+    ath_chrom  one block per chromosome               random.Random(20261028), idx = [rng.choice(ids) for _ in ids]   np.percentile 2.5, 97.5
+                                                      (score_ath.py lines 87 to 90; no per-strain loops)
 
 Occupied blocks = the sorted blocks that hold a ground-truth site or an unmatched call of any arm of the unit (every call set that the
 unit scores). A matched call lies in its site's block. Empty blocks are not in the universe, which is the G3 rule for fly, mouse and
@@ -54,7 +56,9 @@ the per-strain loops, on the number of strains and chromosomes, and on the order
 (the per-strain picks are made and thrown away). NAMES and CHROMS come from ``--yeast-names`` and ``--yeast-chroms`` (the lists of the
 G3 file, in its order). Without them the order is sorted strain names and sorted chromosome names, and ``units.json`` and stderr carry the
 warning ``yeast_order_assumed``: the pooled yeast CI is then not the G3 draw. The yeast unit of this scorer is the pooled one.
-!! The A. thaliana comparison CI (``ath_chrom``) still uses the multinomial draw, not ``random.Random(20261028)`` of score_ath.py.
+Call interval (fly only). The G3 fly scorer reads a call as its own [start, end]. Here a fly call is [min(bL, bR), max(bL, bR)] (bR missing
+or negative: the point bL), and the gap between two intervals is 0 when they overlap. ``objective.species_constants`` (TP0) reads fly calls
+the same way. All other species keep the point bL. ``--call-interval PRESET=0|1`` overrides it.
 
 Presets (section 11): see ``PRESETS``. ``--draws N`` overrides the number of draws (tests only).
 
@@ -79,9 +83,9 @@ import objective as O  # noqa: E402
 
 PRESETS = {
     "ath": dict(block=1_000_000, draws=5000, seed=20261210, keyed=False, universe="all", draw="multinomial", ci="percentile"),                                                       # A. thaliana, also Sha+Kyo pooled
-    "ath_chrom": dict(block=None, draws=5000, seed=20261028, keyed=False, universe="all", draw="multinomial", ci="percentile"),                                                 # comparison CI with the EviTEA paper
+    "ath_chrom": dict(block=None, draws=5000, seed=20261028, keyed=False, universe="all", draw="pyrandom", ci="percentile"),                                                 # comparison CI with the EviTEA paper
     "fly": dict(block=1_000_000, draws=2000, seed=20261004, keyed=True, universe="occupied", draw="integers", ci="sorted_lo_m1",
-                truth_pad=1),
+                truth_pad=1, call_interval=True),
     "mouse": dict(block=5_000_000, draws=2000, seed=20261028, keyed=True, universe="occupied", draw="multinomial", ci="percentile"),
     "yeast": dict(block=None, draws=10000, seed=20261111, keyed=True, universe="all", draw="pyrandom", ci="sorted", stream_order=True),
     "ztri": dict(block=None, draws=2000, seed=20261028, keyed=True, universe="occupied", draw="integers", ci="sorted"),
@@ -90,7 +94,7 @@ SPECIES_PRESET = [("a. thal", "ath"), ("arabidopsis", "ath"), ("d. mel", "fly"),
                   ("m. mus", "mouse"), ("mus ", "mouse"), ("s. cer", "yeast"), ("saccharomyces", "yeast"), ("z. tri", "ztri"), ("zymoseptoria", "ztri")]
 EXTRA_PRESETS = {"ath": ["ath_chrom"]}
 LEARNED = ("hand", "lgbm", "cnn")
-PAD_DEFAULT = {"truth_pad": 0, "call_pad": 0}
+PAD_DEFAULT = {"truth_pad": 0, "call_pad": 0, "call_interval": 0}
 STREAM_ORDER: dict = {"names": None, "chroms": None}      # yeast only: NAMES and CHROMS of the G3 scorer (set by --yeast-names / --yeast-chroms)
 
 
@@ -113,9 +117,9 @@ class Unit:
     """Fixed part of one scoring unit: whole-sample truth and current calls of the samples of one species."""
 
     def __init__(self, name: str, species: str, layer: list[dict], truth: list[dict], samples: set[str], test_rows: list[dict],
-                 kind: str = "pooled", truth_pad: int = 0, call_pad: int = 0):
+                 kind: str = "pooled", truth_pad: int = 0, call_pad: int = 0, call_interval: int = 0):
         self.name, self.species, self.kind = name, species, kind
-        self.truth_pad, self.call_pad = int(truth_pad), int(call_pad)
+        self.truth_pad, self.call_pad, self.call_interval = int(truth_pad), int(call_pad), int(call_interval)
         self.samples = sorted(samples)
         self.test_rows = test_rows
         self.sites: dict[str, list[tuple]] = {s: [] for s in self.samples}
@@ -125,14 +129,14 @@ class Unit:
                 self.sites[r["sample"]].append((r["chrom"], r["start"], r["end"]))
         for r in layer:
             if r["species"] == species and r["sample"] in self.base and r["status"] in O.CALL_STATUSES and r["in_scope"]:
-                self.base[r["sample"]].append((r["chrom"], r["bL"]))
+                self.base[r["sample"]].append(self.call_of(r))
         self.n_sites = sum(len(v) for v in self.sites.values())
 
     def count(self, extra_rows: list[dict]) -> dict:
         """Match the current calls plus the calls at the bL of ``extra_rows`` (already filtered by the later steps)."""
         add: dict[str, list[tuple]] = defaultdict(list)
         for r in extra_rows:
-            add[r["sample"]].append((r["chrom"], r["bL"]))
+            add[r["sample"]].append(self.call_of(r))
         tp_pts, un_pts, n_calls = [], [], 0
         for s in self.samples:
             calls = self.base[s] + add.get(s, [])
@@ -140,12 +144,19 @@ class Unit:
             pairs, _ = O.match_one_to_one(calls, self.match_sites(sites))
             matched_c = {i for i, _ in pairs}
             tp_pts.extend((s, sites[j][0], sites[j][1]) for _, j in pairs)
-            un_pts.extend((s, c[0], c[1]) for i, c in enumerate(calls) if i not in matched_c)
+            un_pts.extend((s, c[0], (c[1] + c[-1]) // 2) for i, c in enumerate(calls) if i not in matched_c)
             n_calls += len(calls)
         stray = set(add) - set(self.samples)
         if stray:
             raise KeyError(f"{self.name}: admitted rows of samples {sorted(stray)} that are not in the unit")
         return dict(tp=len(tp_pts), calls=n_calls, sites=self.n_sites, tp_pts=tp_pts, un_pts=un_pts)
+
+    def call_of(self, r: dict) -> tuple:
+        """A call for the matcher: (chrom, bL), or with ``call_interval`` (chrom, min(bL, bR), max(bL, bR)) (the G3 fly scorer reads a call as
+        its own [start, end]). bR missing or negative: the point bL."""
+        if self.call_interval:
+            return (r["chrom"], *L.call_span(r["bL"], r.get("bR")))
+        return (r["chrom"], r["bL"])
 
     def match_sites(self, sites: list[tuple]) -> list[tuple]:
         """Sites as the matcher sees them. ``truth_pad`` = the interval is at least [start, start + truth_pad] (the G3 fly scorer reads a
@@ -201,7 +212,7 @@ class Blocks:
         self.keys = sorted(keys)
         self.n_samples = len({k[0] for k in self.keys})
         self.n_chroms = len({k[1] for k in self.keys})
-        if preset.get("draw") == "pyrandom":
+        if preset.get("draw") == "pyrandom" and preset.get("stream_order"):
             self.keys = self._stream_order(self.keys, warnings)
         self.ix = {k: i for i, k in enumerate(self.keys)}
         self.n = len(self.keys)
@@ -247,13 +258,14 @@ class Blocks:
         if mode == "integers":                         # score_fly_freeze_lrcheck2.py line 87; score_three_tools_chrblock.py line 122
             idx = np.random.default_rng(seed).integers(0, nb, size=(n_draws, nb))
             return self.counts_of(idx)
-        if mode == "pyrandom":                         # score_yeast_553_rerun.py lines 81 to 110
+        if mode == "pyrandom":                         # score_yeast_553_rerun.py lines 81 to 110; score_ath.py lines 87 to 90 (no strain loops)
             rng = random.Random(seed)
-            chroms = list(range(self.n_chroms))
-            for _ in range(self.n_samples):            # per-strain loops: the picks are thrown away, the stream state is what counts
-                for _ in range(n_draws):
-                    for _ in chroms:
-                        rng.choice(chroms)
+            if self.preset.get("stream_order"):        # yeast only
+                chroms = list(range(self.n_chroms))
+                for _ in range(self.n_samples):        # per-strain loops: the picks are thrown away, the stream state is what counts
+                    for _ in range(n_draws):
+                        for _ in chroms:
+                            rng.choice(chroms)
             ids = list(range(nb))
             idx = np.empty((n_draws, nb), dtype=np.int64)
             for d in range(n_draws):
@@ -445,6 +457,8 @@ def main(argv=None) -> int:
     ap.add_argument("--preset", nargs="*", default=[], help="species=preset overrides")
     ap.add_argument("--truth-pad", nargs="*", default=[], help="preset=N: matching reads a site as [start, max(end, start + N)] (fly default 1)")
     ap.add_argument("--call-pad", nargs="*", default=[], help="preset=N: matching reads a call as [bL, bL + N] (default 0)")
+    ap.add_argument("--call-interval", nargs="*", default=[], help="preset=0|1: 1 = matching reads a call as [min(bL, bR), max(bL, bR)] (fly default 1, "
+                                                                    "other presets 0)")
     ap.add_argument("--yeast-names", nargs="*", default=None, help="NAMES of the G3 yeast scorer, in its order (the pooled draw picks by index)")
     ap.add_argument("--yeast-chroms", nargs="*", default=None, help="CHROMS of the G3 yeast scorer, in its order")
     ap.add_argument("--draws", type=int, default=None, help="tests only: number of draws")
@@ -466,7 +480,8 @@ def main(argv=None) -> int:
     warnings: list[str] = []
     info: dict = {}
     all_scores, all_pairs = [], []
-    pad_over = {k: dict(kv.split("=", 1) for kv in v) for k, v in (("truth_pad", a.truth_pad), ("call_pad", a.call_pad))}
+    pad_over = {k: dict(kv.split("=", 1) for kv in v) for k, v in (("truth_pad", a.truth_pad), ("call_pad", a.call_pad),
+                                                                                   ("call_interval", a.call_interval))}
 
     def pads(species):
         pn = over.get(species) or preset_for(species)
@@ -477,7 +492,8 @@ def main(argv=None) -> int:
         presets = [main_p] + EXTRA_PRESETS.get(main_p, [])
         arms = arm_rows(unit, ctx, rows, decisions if unit.kind != "full" else None, outer, fold)
         ui = dict(kind=unit.kind, species=unit.species, samples=unit.samples, test_rows=len(unit.test_rows), sites=unit.n_sites,
-                  no_candidates=getattr(unit, "no_candidates", False), truth_pad=unit.truth_pad, call_pad=unit.call_pad)
+                  no_candidates=getattr(unit, "no_candidates", False), truth_pad=unit.truth_pad, call_pad=unit.call_pad,
+                  call_interval=unit.call_interval)
         sc, pr = score_unit(unit, arms, presets, sizes, warnings, a.draws, ui)
         info[unit.name] = ui
         all_scores += sc

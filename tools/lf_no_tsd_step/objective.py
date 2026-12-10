@@ -55,6 +55,7 @@ import make_folds as MF  # noqa: E402
 NEAR_BP = 500
 CALL_STATUSES = ("ADDED", "NEAR_EVITEA")
 SEED_LGBM, SEED_CNN, SEED_SIM = 20261211, 20261212, 20261213
+BLASTN_PATH = "/work/users/t/a/taksir/mousevita/envs/asm/bin/blastn"     # BLAST 2.17.0+, read only, outside the project folder (section 15)
 PINS = {"lightgbm": "4.7.0", "torch": "2.15.0"}          # section 8 (R8); pyarrow 23.0.1 is recorded, not enforced
 LAYER_COLUMNS = ["run", "sample", "species", "scan", "chrom", "bL", "bR", "tsd", "cluster", "status", "e", "in_scope"]
 TRUTH_COLUMNS = ["sample", "species", "chrom", "start", "end", "site_id", "class", "called", "in_scope"]
@@ -73,12 +74,21 @@ def environment_report() -> dict:
             out[pkg] = getattr(mod, "__version__", "unknown")
         except Exception:                                   # noqa: BLE001
             out[pkg] = None
-    try:
-        import subprocess
+    import os
+    import shutil
+    import subprocess
 
-        out["blastn"] = subprocess.run(["blastn", "-version"], capture_output=True, text=True, timeout=20).stdout.split("\n")[0].strip() or None
-    except Exception:                                       # noqa: BLE001
-        out["blastn"] = None
+    out["blastn"], out["blastn_path"] = None, None
+    for exe in (shutil.which("blastn"), os.environ.get("LF_BLASTN"), BLASTN_PATH):    # PATH first, then the project copy (section 15)
+        if not exe or not os.path.exists(exe):
+            continue
+        try:
+            v = subprocess.run([exe, "-version"], capture_output=True, text=True, timeout=20).stdout.split("\n")[0].strip() or None
+        except Exception:                                   # noqa: BLE001
+            continue
+        if v:
+            out["blastn"], out["blastn_path"] = v, exe
+            break
     return out
 
 
@@ -147,8 +157,9 @@ def assign(cost: list[list[float]]) -> list[tuple[int, int]]:
 
 
 def match_one_to_one(calls, sites, tol: int = NEAR_BP) -> tuple[list[tuple[int, int]], int]:
-    """One-to-one matching of calls to sites. ``calls``: (chrom, position). ``sites``: (chrom, start, end), closed intervals.
-    A pair needs interval distance <= tol. The matching has the most pairs, and among those the least total distance.
+    """One-to-one matching of calls to sites. ``calls``: (chrom, position) or (chrom, lo, hi) (a call interval, closed). ``sites``:
+    (chrom, start, end), closed intervals. A pair needs interval distance <= tol (the gap between the two intervals; a point is [x, x]).
+    The matching has the most pairs, and among those the least total distance.
     Returns ([(call index, site index)], total distance). Ties are settled by index order (deterministic)."""
     by_site: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
     for j, (ch, s, e) in enumerate(sites):
@@ -159,14 +170,16 @@ def match_one_to_one(calls, sites, tol: int = NEAR_BP) -> tuple[list[tuple[int, 
         starts[ch] = [x[0] for x in v]
         span[ch] = max(x[1] - x[0] for x in v)
     edges: dict[int, dict[int, int]] = {}
-    for i, (ch, x) in enumerate(calls):
+    for i, call in enumerate(calls):
+        ch = call[0]
+        lo, hi = (int(call[1]), int(call[1])) if len(call) == 2 else (int(call[1]), int(call[2]))
         v = by_site.get(ch)
         if not v:
             continue
-        lo = bisect.bisect_left(starts[ch], x - tol - span[ch])
-        hi = bisect.bisect_right(starts[ch], x + tol)
-        for s, e, j in v[lo:hi]:
-            d = L.interval_distance(int(x), s, e)
+        a = bisect.bisect_left(starts[ch], lo - tol - span[ch])
+        b = bisect.bisect_right(starts[ch], hi + tol)
+        for s, e, j in v[a:b]:
+            d = L.interval_gap(lo, hi, s, e)
             if d <= tol:
                 edges.setdefault(i, {})[j] = d
     # connected components of the edge graph
@@ -312,7 +325,7 @@ def species_constants(layer: list[dict], truth: list[dict]) -> dict[str, dict]:
     sites: dict[tuple, list] = defaultdict(list)
     for r in layer:
         if r["status"] in CALL_STATUSES and r["in_scope"]:
-            calls[(r["species"], r["sample"])].append((r["chrom"], r["bL"]))
+            calls[(r["species"], r["sample"])].append((r["chrom"], *L.call_span(r["bL"], r.get("bR"))) if L.call_interval_species(r["species"]) else (r["chrom"], r["bL"]))
     for r in truth:
         if r["in_scope"]:
             sites[(r["species"], r["sample"])].append(r)
