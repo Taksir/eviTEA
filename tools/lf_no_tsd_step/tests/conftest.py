@@ -11,7 +11,7 @@ sys.path.insert(0, str(HERE.parent))
 os.environ.setdefault("EVITEA_SRC", str(HERE.parents[2] / "src"))
 
 PLACE_COLS = ["chrom", "bL", "bR", "delta", "two_sided", "lseg_len", "rseg_len", "rep", "seg_reject", "stage", "dup", "cluster", "track",
-              "fam_pair", "fam_vtsd"]
+              "fam_pair", "fam_vtsd", "lstop", "rstop"]
 FAM_COLS = ["place_idx", "chrom", "bL", "bR", "tsd", "cluster", "status", "scan", "origin", "check", "e", "c"]
 
 
@@ -27,7 +27,7 @@ def write_tsv(path, cols, rows):
             fh.write("\t".join(str(r.get(c, "")) for c in cols) + "\n")
 
 
-def build_world(d: Path, with_manifest_extras=True):
+def build_world(d: Path, anchored=False):
     d = Path(d)
     d.mkdir(parents=True, exist_ok=True)
     refs = {"chr1": rnd(6000, 1), "chr2": rnd(6000, 2)}
@@ -35,10 +35,15 @@ def build_world(d: Path, with_manifest_extras=True):
     core = rnd(400, 7)
 
     def site(chrom, bL, o, cl, two=1, dup=0, track="unique", vtsd="", status="KEPT", check=""):
+        anc = anchored and cl == "1" and bL in (1000, 2000)               # an anchored left segment, unlike the others
         ls = core[:120] + rnd(10, bL)
         rs = rnd(10, bL + 1) + core[-120:]
+        if anc:                                   # the right segment of an anchored member is a diverged copy; its left segment is plain-identical
+            r_ = random.Random(bL)
+            rs = "".join(c if r_.random() > 0.15 else r_.choice("ACGT") for c in rs)
         p = dict(chrom=chrom, bL=bL, bR=(bL - o) if two else "", delta=o if two else "", two_sided=two, lseg_len=len(ls),
-                 rseg_len=len(rs), rep=0.1, seg_reject="", stage="S4_pass", dup=dup, cluster=cl, track=track, fam_pair="", fam_vtsd=vtsd)
+                 rseg_len=len(rs), rep=0.1, seg_reject="", stage="S4_pass", dup=dup, cluster=cl, track=track, fam_pair="", fam_vtsd=vtsd,
+                 lstop="a_end" if anc else "", rstop="")
         fam = dict(chrom=chrom, bL=bL, bR=p["bR"], cluster=cl, status=status, scan="first", check=check, e=0.5, c=0.9)
         return p, fam, ls, rs
 
@@ -54,6 +59,14 @@ def build_world(d: Path, with_manifest_extras=True):
     with open(d / "segs.fa", "w") as fh:
         for p, _, ls, rs in S:
             fh.write(f">{p['chrom']}:{p['bL']}:lseg:cl{p['cluster']}\n{ls}\n>{p['chrom']}:{p['bL']}:rseg:cl{p['cluster']}\n{rs}\n")
+    if anchored:                                  # the family table's c of each cluster, by the run's own rule (priority on, minimum 3)
+        from evitea.library_free import assemble as AS, priority as PR
+        import lf_common as L
+        pl, sg = L.read_places(d / "places.tsv"), L.read_segments(d / "segs.fa")
+        mp, ma = PR.cluster_members(pl, sg, priority=True), PR.cluster_members(pl, sg, priority=False)
+        for s_ in S:
+            cl = s_[0]["cluster"]
+            s_[1]["c"] = repr(AS._judged(mp[cl], ma[cl], 3, None)[0])
     write_tsv(d / "family.tsv", FAM_COLS, [s[1] for s in S])
     write_tsv(d / "truth.tsv", ["sample", "chrom", "start", "end", "site_id", "class", "called"],
               [dict(sample="S1", chrom="chr1", start=1100, end=1100, site_id="T1", **{"class": "helitron"}, called=0),

@@ -8,9 +8,9 @@ def test_diag_prints_the_readings(tmp_path, capsys):
                    "--pairs", str(tmp_path / "pairs.tsv")]) == 0
     out = capsys.readouterr().out
     assert "=== R1:first:1" in out and "R1 build_features" in out and "R4 priority+min3" in out and "stored (c, c_pairs, c_used)" in out
-    lines = [ln for ln in out.splitlines() if ln.strip().startswith(("R1 build", "R2 plain"))]
+    lines = [ln for ln in out.splitlines() if ln.strip().startswith(("R1 build", "R4 prio"))]
     c = [ln.split("c=")[1].split()[0] for ln in lines]
-    assert c[0] == c[1]                                                  # R1 equals R2 in the first cluster
+    assert c[0] == c[1]                                                  # R1 equals R4
     assert (tmp_path / "pairs.tsv").read_text().startswith("cluster\ti\tj\tidentity")
 
 

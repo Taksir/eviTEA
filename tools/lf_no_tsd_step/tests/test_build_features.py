@@ -198,3 +198,41 @@ def test_per_run_scope_changes_gate_rows(tmp_path):
     out3 = tmp_path / "out3"
     assert B.main(["--manifest", str(d / "manifest3.tsv"), "--out", str(out3)]) == 0
     assert json.loads((out3 / "A_thaliana.qc.json").read_text())["gate_rows_by_run"] == {"R1": 1, "R2": 1}
+
+
+def test_c22_equals_the_stored_c_of_the_family_table(tmp_path):
+    """The family table's c follows the run's rule (priority on, minimum 3). C22 must equal it, where plain feat_c on all segments does not."""
+    from evitea.library_free import priority as PR
+    import lf_common as LL
+    w = build_world(tmp_path / "w", anchored=True)
+    d = w["dir"]
+    pl, sg = LL.read_places(d / "places.tsv"), LL.read_segments(d / "segs.fa")
+    plain = CL.feat_c(PR.cluster_members(pl, sg, priority=False)["1"])[0]
+    stored = float([r for r in LL.read_places(d / "family.tsv") if r["cluster"] == "1"][0]["c"])
+    assert abs(plain - stored) > 1e-6                          # the anchored left segments lower the plain c
+    out = tmp_path / "o"
+    assert B.main(["--manifest", str(d / "manifest.tsv"), "--out", str(out)]) == 0
+    qc = json.loads((out / "A_thaliana.qc.json").read_text())
+    assert qc["c_vs_family_table"]["n"] == 3 and qc["c_vs_family_table"]["max_abs_diff"] < 1e-12 and qc["c_vs_family_table"]["n_over_1e_9"] == 0
+    assert qc["c22_rule"] == dict(first_pass_priority=True, identity_min_comparisons=3)
+    import pyarrow.parquet as pq
+    t = pq.read_table(out / "A_thaliana.features.parquet").to_pydict()
+    i = t["row_id"].index("S1|first|chr1|1000|1")
+    assert t["C22_c"][i] == pytest.approx(stored, abs=1e-12)
+    # with the rule off, C22 is the plain reading and the control shows the difference
+    out2 = tmp_path / "o2"
+    assert B.main(["--manifest", str(d / "manifest.tsv"), "--out", str(out2), "--c-priority", "off", "--c-min-comparisons", "0"]) == 0
+    qc2 = json.loads((out2 / "A_thaliana.qc.json").read_text())
+    assert qc2["c_vs_family_table"]["max_abs_diff"] == pytest.approx(abs(plain - stored), abs=1e-9)
+
+
+def test_identity_features_minimum_and_fallback():
+    base = rnd(300, 11)
+    same = [[base], [base], [base]]
+    assert B.identity_features("u", same, same, 3)["C22_c"] == pytest.approx(1.0)
+    assert math.isnan(B.identity_features("u", same[:2], same[:2], 3)["C22_c"])      # one pair only: below the minimum, not judged
+    # the priority members hold one usable pair, all members give three: fall back to all members
+    allm = [[base], [base], [base]]
+    prio = [[base], [base], []]
+    assert B.identity_features("u", allm, prio, 3)["C22_c"] == pytest.approx(1.0)
+    assert B.identity_features("u", allm, prio, 0)["c_used"] == 1                     # no minimum: the one pair of the priority members

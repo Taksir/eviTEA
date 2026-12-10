@@ -4,7 +4,7 @@
 For each named cluster it prints the members, the stored ``c`` / ``c_pairs`` / ``c_used`` of the family table, and ``c`` under these readings of
 "the members of the cluster", each as (c, pairs, used) and the difference to the stored c:
 
-    R1 build_features   what build_features.py wrote as C22 (all members, segments of 60 letters or more, its own pair choice)
+    R1 build_features   what build_features.py writes as C22: reading R4 (it must equal R4; before the fix it was R2)
     R2 plain            ``calling.feat_c`` on all members: the run with first_pass_priority off and identity_min_comparisons 0
                         (``Options.previous()``)
     R3 priority         first_pass_priority on, no minimum: members keep only plain-extension segments (``priority.cluster_members``)
@@ -12,7 +12,7 @@ For each named cluster it prints the members, the stored ``c`` / ``c_pairs`` / `
                         when R3 gives fewer than 3 usable pairs, NaN when both give fewer
     R5 min3             first_pass_priority off, identity_min_comparisons 3 (R2, or NaN below 3 usable pairs)
 
-R1 must equal R2 (the test suite checks it). If the stored c equals R3 or R4, the stored run used the priority rule and C22 has to use it too.
+R1 must equal R4 (the test suite checks it). The diagnostic job of 10 Dec found the stored c equal to R4 in 12 of 12 clusters.
 If it equals none, the members or the segments differ from the run (other places or family files, a regrouped second scan, other run
 folder). Compare ``c_pairs`` and ``c_used`` first: they show whether the member set is the same.
 
@@ -100,7 +100,7 @@ def main(argv=None) -> int:
         total = n * (n - 1) // 2
         print(f"pairs: {total} possible, {min(total, CL.C_MAXPAIRS)} used (cap {CL.C_MAXPAIRS}{', sampled with seed ' + str(CL.C_SEED) if total > CL.C_MAXPAIRS else ', all pairs'})")
         # R1: the build_features reading
-        r1 = B.identity_features(name, [list(m) for m in allm])
+        r1 = B.identity_features(name, [list(m) for m in allm], [list(m) for m in prio], 3)
         rd = {"R1 build_features": (r1["C22_c"], r1["c_pairs"], r1["c_used"])}
         rd["R2 plain"] = CL.feat_c(allm)
         rd["R3 priority"] = CL.feat_c(prio)

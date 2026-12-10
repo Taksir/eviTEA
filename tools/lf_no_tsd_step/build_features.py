@@ -39,6 +39,8 @@ import lf_common as L  # noqa: E402
 from lf_common import NAN  # noqa: E402
 
 CL, P = L.evitea_modules()
+from evitea.library_free import assemble as AS  # noqa: E402  (_judged: the rule that sets the family table's c)
+from evitea.library_free import priority as PR  # noqa: E402
 
 NEAR_BP = 500            # a ground-truth site or an assembly insertion "within 500 bp" (section 4.3)
 EXT_MAX = P.EXT_MAX      # 600, the cap of a segment
@@ -107,7 +109,7 @@ def read_manifest(path: str) -> dict[str, dict]:
 # ------------------------------------------------------------------------------------------------ members
 class Member:
     __slots__ = ("species", "sample", "run", "scan", "chrom", "bL", "bR", "delta", "o", "two", "lseg", "rseg", "lseg_len",
-                 "rseg_len", "rep", "seg_reject", "cluster", "uid", "track", "fam_pair", "fam_vtsd", "key", "meta", "feat")
+                 "rseg_len", "rep", "seg_reject", "cluster", "uid", "track", "fam_pair", "fam_vtsd", "key", "meta", "feat", "prio")
 
     def __init__(self):
         self.meta: dict = {}
@@ -124,6 +126,9 @@ def load_members(run: dict, species: str, family_index: dict) -> list[Member]:
             raise ValueError(f"{run['run']}: {scan} places given without segments")
         rows = L.read_places(pf)
         segs = L.read_segments(sf)
+        # the segments the run's own family-identity measure compares (first_pass_priority on): per cluster, in table order
+        prio = PR.cluster_members(rows, segs, priority=True)
+        seen: Counter = Counter()
         for r in rows:
             if not (r.get("stage") == "S4_pass" and r.get("dup") != "1" and r.get("cluster", "") != ""):
                 continue
@@ -132,6 +137,8 @@ def load_members(run: dict, species: str, family_index: dict) -> list[Member]:
             if len(ls) != int(r.get("lseg_len") or 0) or len(rs) != int(r.get("rseg_len") or 0):
                 raise ValueError(f"segments do not match the places table at {r['chrom']}:{r['bL']} cl{r['cluster']} ({scan})")
             m = Member()
+            m.prio = prio[r["cluster"]][seen[r["cluster"]]]
+            seen[r["cluster"]] += 1
             m.species, m.sample, m.run, m.scan = species, run["sample"], run["run"], scan
             m.chrom, m.bL = r["chrom"], int(r["bL"])
             m.bR = L.fint(r.get("bR"))
@@ -266,8 +273,12 @@ def _qualifying(segs: list[list[str]]) -> list[int]:
     return [i for i, s in enumerate(segs) if s]
 
 
-def identity_features(uid: str, seglists: list[list[str]]) -> dict:
-    """C22 (the code's c, same pair choice as ``calling.feat_c``), C23 and C24. One cache serves all three."""
+def identity_features(uid: str, seglists: list[list[str]], c_members: list[list[str]] | None = None, c_min: int = 0) -> dict:
+    """C22 (the code's c), C23 and C24. C23 and C24 use ``seglists``, the segments of all members.
+
+    C22 is the c of the family table. With ``c_members`` given it follows the rule of the run (``assemble._judged``): the pair choice of
+    ``calling.feat_c`` on ``c_members`` (the first-pass priority members of ``priority.cluster_members``), all of ``seglists`` when that
+    gives fewer than ``c_min`` usable pairs, NaN when both give fewer. Without ``c_members`` it is ``feat_c`` on ``seglists``."""
     cache: dict[tuple[int, int], float | None] = {}
 
     def pid(i, j):
@@ -290,7 +301,14 @@ def identity_features(uid: str, seglists: list[list[str]]) -> dict:
     rng = L.stable_rng(uid, "ident")
     sp = L.sample_pairs(len(q), PAIRS_ALL_UP_TO, PAIRS_SAMPLED, rng)
     vals = [v for i, j in sp for v in [pid(q[i], q[j])] if v is not None]
-    out = dict(C22_c=float(np.median(cvals)) if cvals else NAN, c_pairs=len(cpairs), c_used=len(cvals),
+    c22 = (float(np.median(cvals)) if cvals else NAN, len(cpairs), len(cvals))
+    if c_members is not None:
+        if c_members == seglists:                       # the same segments: the measure above, with the minimum of the run
+            if c_min and c22[2] < c_min:
+                c22 = (NAN, c22[1], c22[2])
+        else:
+            c22 = AS._judged(c_members, seglists, c_min, None)
+    out = dict(C22_c=c22[0], c_pairs=c22[1], c_used=c22[2],
                C24_align_share=(len(vals) / len(sp)) if sp else NAN,
                C23_ident_iqr=float(np.percentile(vals, 75) - np.percentile(vals, 25)) if vals else NAN)
     return out
@@ -353,7 +371,7 @@ def cluster_job(uid: str) -> tuple[str, list[dict], dict]:
         c["C21_target_agree"] = NAN
     # identity
     seglists = [[s for s in (m.lseg, m.rseg) if len(s) >= CL.SEG_MIN] for m in mem]
-    ident = identity_features(uid, seglists)
+    ident = identity_features(uid, seglists, [m.prio for m in mem] if _ST.get("c_priority", True) else None, _ST.get("c_min", 3))
     c.update({k: v for k, v in ident.items() if k.startswith("C")})
     c["C25_seglen_median"] = L.median([mem[i].lseg_len + mem[i].rseg_len for i in two])
     cl = [sf[i]["S11_closed"] for i in two]
@@ -495,7 +513,7 @@ def label_levels(m: Member, truth: Sites | None, asm: Sites | None) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------ species
-def process_species(species: str, cfg: dict, out: Path, workers: int, log) -> dict:
+def process_species(species: str, cfg: dict, out: Path, workers: int, log, c_priority: bool = True, c_min: int = 3) -> dict:
     t0 = time.time()
     refs = L.read_fasta(cfg["reference"])
     log(f"{species}: reference {len(refs)} contigs, {sum(map(len, refs.values())):,} bp")
@@ -534,7 +552,7 @@ def process_species(species: str, cfg: dict, out: Path, workers: int, log) -> di
     clusters: dict[str, list[Member]] = defaultdict(list)
     for m in members:
         clusters[m.uid].append(m)
-    _ST.update(clusters=clusters, refs=refs)
+    _ST.update(clusters=clusters, refs=refs, c_priority=c_priority, c_min=c_min)
     uids = sorted(clusters, key=lambda u: -len(clusters[u]))     # the largest first
     cres: dict[str, dict] = {}
     log(f"{species}: features of {len(uids):,} clusters on {workers} worker(s)")
@@ -585,6 +603,7 @@ def process_species(species: str, cfg: dict, out: Path, workers: int, log) -> di
         rows.append((meta, feat))
     write_outputs(species, rows, out)
     qc = qc_report(species, rows, c_diff, cres, t0)
+    qc["c22_rule"] = dict(first_pass_priority=c_priority, identity_min_comparisons=c_min)
     (out / f"{species.replace(' ', '_').replace('.', '')}.qc.json").write_text(json.dumps(qc, indent=1, sort_keys=True))
     return qc
 
@@ -641,6 +660,9 @@ def main(argv=None) -> int:
     ap.add_argument("--species", nargs="*", help="only these species (default: all in the manifest)")
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--evitea-src", default=None)
+    ap.add_argument("--c-priority", choices=("on", "off"), default="on",
+                    help="C22 follows the run's first_pass_priority rule (default on, as Options): members keep their plain-extension segments")
+    ap.add_argument("--c-min-comparisons", type=int, default=3, help="identity_min_comparisons of the run (default 3, as Options)")
     a = ap.parse_args(argv)
     if a.evitea_src:
         L.add_evitea_src(a.evitea_src)
@@ -651,7 +673,7 @@ def main(argv=None) -> int:
     for sp, cfg in man.items():
         if a.species and sp not in a.species:
             continue
-        qc = process_species(sp, cfg, out, a.workers, log)
+        qc = process_species(sp, cfg, out, a.workers, log, a.c_priority == "on", a.c_min_comparisons)
         log(f"{sp}: done in {qc['seconds']} s, peak {qc['peak_rss_gb']} GB, gate rows {qc['gate_rows']}")
     return 0
 

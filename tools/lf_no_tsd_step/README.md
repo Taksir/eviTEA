@@ -8,13 +8,14 @@ Scripts written to the analysis freeze v4 PRE-FREEZE file (sections 4 to 10 and 
 | `build_features.py` | The Sycamore feature job. One row per site, 54 features, set (a) or (b), check, scope, label level. Writes `<species>.features.parquet`, `<species>.rows.tsv.gz`, `<species>.qc.json`. |
 | `make_folds.py` | Split A, split B, leave-one-species-out and final folds, plus inner folds, from the row tables. |
 | `hand_rule.py` | The hand rule of section 7: admit mask, threshold grids, the fit with the tie-break. The objective J of section 9 is passed in (it lives in `objective.py`, not in this thread). |
-| `tests/` | 35 unit tests on small made-up inputs (`PYTHONPATH=<repo>/src python3 -m pytest tools/lf_no_tsd_step/tests`). |
+| `tests/` | 39 unit tests on small made-up inputs (`PYTHONPATH=<repo>/src python3 -m pytest tools/lf_no_tsd_step/tests`). |
+| `fly_scope_rows.py` | Text-only helper. Writes the fly manifest rows with per-strain scope (GIM-024 and MUN-009 on 2L and 2R, SLA-001 and JUT-011 on all five arms). Computes nothing else. |
 | `diag_c22.py` | Diagnostic for the C22 control: members, pairs and c under five readings for named clusters. Computes only those clusters. |
 | `feature_job.sbatch` | Template for the feature job. Not submitted. |
 | `SCRIPT_HASHES.sha256` | sha256 of each script, for section 15. |
 
 `build_features.py` imports `calling.py` and `_p4_lib.py` from `src/evitea/library_free/` of the same repository (read only, never edited). It reuses
-`calling.pair_identity` and the pair choice of `calling.feat_c`, so C22 equals the stored `c` of the family table. The job prints the largest difference.
+`calling.pair_identity` and the pair choice of `calling.feat_c`. C22 follows reading R4 (the run's own rule): members come from `priority.cluster_members` with `first_pass_priority` on, and `assemble._judged` applies `identity_min_comparisons` (default 3, NaN below it, fall back to all members). Options `--c-priority on|off` and `--c-min-comparisons N` (defaults on and 3) switch this. C22 then equals the stored `c` of the family table. The job prints the largest difference and writes the rule in the QC file (`c22_rule`). C23 and C24 stay on all members.
 
 ## Manifest of the feature job
 
