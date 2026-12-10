@@ -32,6 +32,8 @@ The universe, the draw and the CI points follow the G3 scorer of the species (``
 
     preset  universe                                  draw (G3 source)                                           CI points
     ath     every block of every scored contig        multinomial(nb, 1/nb), seed 20261210 (new in this paper)   np.percentile 2.5, 97.5
+    brapa   as ath (keyed=False: one draw takes a block with the sites and calls of every accession of the species), seed 20261216
+    bmori   as ath, seed 20261217 (held-out species of freeze sections 11 and 12.5; no extra comparison preset)
     fly     occupied blocks (see below)               default_rng(seed).integers(0, nb, (draws, nb))             sorted d[int(.025 n) - 1], d[int(.975 n) - 1]
                                                       (score_fly_freeze_lrcheck2.py line 87)                     (n = 2000: d[49], d[1949])
     mouse   occupied blocks                           default_rng(seed).multinomial(nb, 1/nb, draws)             np.percentile 2.5, 97.5
@@ -83,6 +85,8 @@ import objective as O  # noqa: E402
 
 PRESETS = {
     "ath": dict(block=1_000_000, draws=5000, seed=20261210, keyed=False, universe="all", draw="multinomial", ci="percentile"),                                                       # A. thaliana, also Sha+Kyo pooled
+    "brapa": dict(block=1_000_000, draws=5000, seed=20261216, keyed=False, universe="all", draw="multinomial", ci="percentile"),                                                   # B. rapa held-out species (sealed test), the ath rule with its own seed
+    "bmori": dict(block=1_000_000, draws=5000, seed=20261217, keyed=False, universe="all", draw="multinomial", ci="percentile"),                                                   # B. mori (silkworm) held-out species, the ath rule with its own seed
     "ath_chrom": dict(block=None, draws=5000, seed=20261028, keyed=False, universe="all", draw="pyrandom", ci="percentile"),                                                 # comparison CI with the EviTEA paper
     "fly": dict(block=1_000_000, draws=2000, seed=20261004, keyed=True, universe="occupied", draw="integers", ci="sorted_lo_m1",
                 truth_pad=1, call_interval=True),
@@ -91,7 +95,8 @@ PRESETS = {
     "ztri": dict(block=None, draws=2000, seed=20261028, keyed=True, universe="occupied", draw="integers", ci="sorted"),
 }
 SPECIES_PRESET = [("a. thal", "ath"), ("arabidopsis", "ath"), ("d. mel", "fly"), ("drosophila", "fly"), ("mouse", "mouse"),
-                  ("m. mus", "mouse"), ("mus ", "mouse"), ("s. cer", "yeast"), ("saccharomyces", "yeast"), ("z. tri", "ztri"), ("zymoseptoria", "ztri")]
+                  ("m. mus", "mouse"), ("mus ", "mouse"), ("s. cer", "yeast"), ("saccharomyces", "yeast"), ("z. tri", "ztri"), ("zymoseptoria", "ztri"),
+                  ("b. rapa", "brapa"), ("brassica", "brapa"), ("b. mori", "bmori"), ("bombyx", "bmori"), ("silkworm", "bmori")]
 EXTRA_PRESETS = {"ath": ["ath_chrom"]}
 LEARNED = ("hand", "lgbm", "cnn")
 PAD_DEFAULT = {"truth_pad": 0, "call_pad": 0, "call_interval": 0}

@@ -416,3 +416,64 @@ def test_ath_chrom_draw_is_the_g3_random_stream():
     assert {r["blocks"] for r in sr} == {5}
     assert S.PRESETS["ath"]["draw"] == "multinomial" and not S.PRESETS["ath"].get("stream_order")      # the main ath draw is unchanged
     assert S.PRESETS["yeast"]["stream_order"] and S.PRESETS["yeast"]["draw"] == "pyrandom"             # yeast keeps its per-strain loops
+
+
+# ------------------------------------------------------------------------------------------------ held-out species presets (B. rapa, B. mori)
+def test_heldout_species_names():
+    for n in ("B. rapa", "Brassica rapa", "brassica", "b. rapa subsp. pekinensis"):
+        assert S.preset_for(n) == "brapa"
+    for n in ("B. mori", "Bombyx mori", "bombyx", "Silkworm", "silkworm"):
+        assert S.preset_for(n) == "bmori"
+    assert S.preset_for("A. thaliana") == "ath" and S.preset_for("Mouse") == "mouse"
+    assert "brapa" not in S.EXTRA_PRESETS and "bmori" not in S.EXTRA_PRESETS and S.EXTRA_PRESETS == {"ath": ["ath_chrom"]}
+
+
+def test_heldout_presets_copy_ath_but_the_seed():
+    for name, seed in (("brapa", 20261216), ("bmori", 20261217)):
+        assert S.PRESETS[name] == {**S.PRESETS["ath"], "seed": seed}
+        assert S.PRESETS[name]["keyed"] is False and S.PRESETS[name]["draws"] == 5000 and S.PRESETS[name]["block"] == 1_000_000
+
+
+def test_heldout_unit_equals_ath_with_the_seed_swapped():
+    layer, truth, sizes = spread_world()
+    u = S.Unit("u", "SP", layer, truth, {"S1"}, [])
+    base = {(r["arm"]): r for r in S.score_unit(u, two_arms(u), ["ath"], sizes, [], draws_override=300)[0]}
+    # the same unit under the ath rule with the seed of each new preset gives the new preset's rows
+    for name, seed in (("brapa", 20261216), ("bmori", 20261217)):
+        old = S.PRESETS["ath"]
+        S.PRESETS["ath"] = {**old, "seed": seed}
+        try:
+            ref_s, ref_p = S.score_unit(u, two_arms(u), ["ath"], sizes, [], draws_override=300)
+        finally:
+            S.PRESETS["ath"] = old
+        got_s, got_p = S.score_unit(u, two_arms(u), [name], sizes, [], draws_override=300)
+        key = lambda r: (r["arm"],)
+        for a, b in zip(sorted(ref_s, key=key), sorted(got_s, key=key)):
+            assert {k: v for k, v in a.items() if k != "preset"} == {k: v for k, v in b.items() if k != "preset"}
+        keyp = lambda r: (r["a"], r["b"])
+        for a, b in zip(sorted(ref_p, key=keyp), sorted(got_p, key=keyp)):
+            assert {k: v for k, v in a.items() if k != "preset"} == {k: v for k, v in b.items() if k != "preset"}
+        assert any(r["f1_lo"] != base[r["arm"]]["f1_lo"] or r["f1_hi"] != base[r["arm"]]["f1_hi"] for r in got_s)   # the seed matters
+
+
+def test_heldout_accessions_share_one_block_draw():
+    """keyed=False: the blocks of two accessions of one species are one universe (TU1 and OI1 on the CC1 reference)."""
+    layer, truth, sizes = spread_world(species="B. rapa", samples=("TU1", "OI1"))
+    u = S.Unit("u", "B. rapa", layer, truth, {"TU1", "OI1"}, [])
+    b = S.Blocks(u, S.PRESETS["brapa"], sizes, [])
+    assert b.n == 60 and b.key("TU1", "chr1", 5) == b.key("OI1", "chr1", 5) == ("", "chr1", 0)
+
+
+def test_existing_presets_are_unchanged_by_the_heldout_presets():
+    """The six presets of commit 646b2feb keep every field (rows on the toy data were also compared byte for byte with that commit)."""
+    want = {
+        "ath": (1_000_000, 5000, 20261210, False, "all", "multinomial", "percentile"),
+        "ath_chrom": (None, 5000, 20261028, False, "all", "pyrandom", "percentile"),
+        "fly": (1_000_000, 2000, 20261004, True, "occupied", "integers", "sorted_lo_m1"),
+        "mouse": (5_000_000, 2000, 20261028, True, "occupied", "multinomial", "percentile"),
+        "yeast": (None, 10000, 20261111, True, "all", "pyrandom", "sorted"),
+        "ztri": (None, 2000, 20261028, True, "occupied", "integers", "sorted"),
+    }
+    for k, v in want.items():
+        p = S.PRESETS[k]
+        assert (p["block"], p["draws"], p["seed"], p["keyed"], p["universe"], p["draw"], p["ci"]) == v
