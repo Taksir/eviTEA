@@ -89,14 +89,16 @@ def test_bootstrap_is_paired_reproducible_and_f1_matches_hand_calculation():
 def test_block_keys_by_preset():
     layer, truth, rows, sizes, ctx = world()
     u = unit_of(layer, truth, rows)
+    counts = {a: u.count(sv) for a, (_, sv) in S.arm_rows(u, ctx, rows, None).items()}
     ath = S.Blocks(u, S.PRESETS["ath"], sizes, [])
     assert ath.key("S1", "chr1", 1_999_999) == ("", "chr1", 1)
-    fly = S.Blocks(u, S.PRESETS["fly"], sizes, [])
-    assert fly.key("S1", "chr1", 5) == ("S1", "chr1", 0)
+    fly = S.Blocks(u, S.PRESETS["fly"], sizes, [], counts)
+    assert fly.key("S1", "chr1", 5) == ("S1", "chr1", 0) and fly.n == 1                      # occupied blocks only
     ch = S.Blocks(u, S.PRESETS["yeast"], sizes, [])
     assert ch.n == 1 and ch.key("S1", "chr1", 29_000_000) == ("S1", "chr1", 0)
-    mouse = S.Blocks(u, S.PRESETS["mouse"], sizes, [])
-    assert mouse.n == 6
+    mouse = S.Blocks(u, S.PRESETS["mouse"], sizes, [], counts)
+    assert mouse.n == 1                                                                      # every site and call of the toy lies in 0 to 5 Mb
+    assert S.Blocks(u, S.PRESETS["ath"], sizes, []).n == 30                                  # ath: every block of the scored contig
     assert S.preset_for("A. thaliana") == "ath" and S.preset_for("Mouse") == "mouse" and S.preset_for("Z. tritici") == "ztri"
     assert S.PRESETS["yeast"]["draws"] == 10000 and S.PRESETS["fly"]["seed"] == 20261004
     with pytest.raises(KeyError):
@@ -175,3 +177,152 @@ def test_cli_end_to_end(tmp_path):
     assert cur["calls"] == "12" and cur["tp"] == "4"
     info = json.loads((d / "out" / "units.json").read_text())
     assert info["units"]["splitA:SP"]["presets"]["ath"]["blocks"] == 30
+
+
+# ---------------------------------------------------------------------------------------------- G3 draw code (fix of 10 Dec)
+def spread_world(species="SP", samples=("S1",), chroms=("chr1", "chr2"), chrom_len=30_000_000):
+    """Calls every 700 kb on each chromosome (25 per chromosome, per sample), truth at every second call (+ 3 bp), 12 sites per chromosome."""
+    layer, truth = [], []
+    for s in samples:
+        for ch in chroms:
+            for k in range(25):
+                bl = 300_000 + 700_000 * k
+                layer.append(dict(run="R1", sample=s, species=species, scan="first", chrom=ch, bL=bl, bR=str(bl - 5), tsd="5",
+                                  cluster=f"{ch}{k}", status="ADDED", e="0.05", e_f=0.05, in_scope=1))
+            truth += truth_rows([(f"{s}{ch}T{k}", 300_000 + 700_000 * 2 * k + 3, k % 2 == 0) for k in range(12)], sample=s, species=species,
+                                chrom=ch)
+    sizes = [dict(species=species, sample=s, chrom=ch, length=str(chrom_len), scored="1") for s in samples for ch in chroms]
+    return layer, truth, sizes
+
+
+def extra_calls(sample="S1"):
+    """Second call set: 3 calls at truth sites, 3 stray calls."""
+    return ([dict(sample=sample, chrom="chr1", bL=300_000 + 700_000 * 2 * k + 3) for k in (1, 3, 5)] +
+            [dict(sample=sample, chrom="chr2", bL=900_000 + k * 1_300_000) for k in range(3)])
+
+
+def two_arms(u):
+    ex = extra_calls(u.samples[0])
+    return {"current": ([], []), "junction": (ex, ex)}
+
+
+def test_ath_presets_keep_their_numbers():
+    """Golden values of the first version of score_arms.py (commit 4894dc3a): the A. thaliana presets must not change."""
+    layer, truth, sizes = spread_world()
+    u = S.Unit("u", "SP", layer, truth, {"S1"}, [])
+    sr, pr = S.score_unit(u, two_arms(u), ["ath", "ath_chrom"], sizes, [], draws_override=400)
+    got = {(r["preset"], r["arm"]): (r["blocks"], r["f1"], r["f1_lo"], r["f1_hi"]) for r in sr}
+    assert got[("ath", "current")] == (60, pytest.approx(0.6486486486486487), pytest.approx(0.5633582746478873, abs=1e-12),
+                                       pytest.approx(0.7247757073844029, abs=1e-12))
+    assert got[("ath", "junction")][2:] == (pytest.approx(0.5084611245628194, abs=1e-12), pytest.approx(0.675, abs=1e-12))
+    assert got[("ath_chrom", "current")][0] == 2 and got[("ath_chrom", "junction")][2] == pytest.approx(0.6)
+    d = {(p["preset"], p["a"], p["b"]): p for p in pr}
+    assert d[("ath", "junction", "current")]["lo"] == pytest.approx(-0.0826059308032898, abs=1e-12)
+    assert d[("ath", "junction", "current")]["hi"] == pytest.approx(-0.016055848261327697, abs=1e-12)
+    assert d[("ath", "junction", "current")]["tier"] == "Lower"
+    # and the draw is the multinomial of the first version
+    b = S.Blocks(u, S.PRESETS["ath"], sizes, [])
+    ref = np.random.default_rng(20261210).multinomial(60, np.full(60, 1 / 60), size=50).astype(float)
+    assert np.array_equal(b.draws(50, 20261210), ref)
+
+
+def test_fly_draw_universe_and_ci_follow_g3():
+    layer, truth, sizes = spread_world(chroms=("chr1", "chr2"))
+    u = S.Unit("u", "SP", layer, truth, {"S1"}, [])
+    arms = two_arms(u)
+    counts = {a: u.count(sv) for a, (_, sv) in arms.items()}
+    b = S.Blocks(u, S.PRESETS["fly"], sizes, [], counts)
+    # G3: sorted blocks (strain, chrom, Mb) that hold a site or an unmatched call of any tool
+    want = {("S1", t["chrom"], t["start"] // 10**6) for t in truth}
+    for c in counts.values():
+        want |= {("S1", ch, p // 10**6) for _, ch, p in c["un_pts"]}
+    assert b.keys == sorted(want) and b.n == len(want) and b.n < 60                          # empty blocks are out
+    W = b.draws(2000, 20261004)
+    idx = np.random.default_rng(20261004).integers(0, b.n, size=(2000, b.n))                 # line 87 of score_fly_freeze_lrcheck2.py
+    cnt = np.random.default_rng(1).integers(0, 5, size=(b.n, 3)).astype(float)               # any block counts
+    assert np.array_equal(W @ cnt, cnt[idx].sum(1))
+    f1 = lambda a: 2 * a[..., 0] / (2 * a[..., 0] + a[..., 1] + a[..., 2])
+    d = np.sort(f1(cnt[idx].sum(1)))
+    assert S.ci(f1(W @ cnt), "sorted_lo_m1") == (d[49], d[1949])                             # fly: d[49], d[1949]
+    assert S.ci(f1(W @ cnt), "sorted") == (d[50], d[1949])                                   # Z. tritici: d[int(.025 n)], d[int(.975 n) - 1]
+    sr, pr = S.score_unit(u, arms, ["fly"], sizes, [], draws_override=300)
+    assert {r["blocks"] for r in sr} == {b.n}
+
+
+def test_ztri_and_mouse_draws_follow_g3():
+    layer, truth, sizes = spread_world(species="SP")
+    u = S.Unit("u", "SP", layer, truth, {"S1"}, [])
+    counts = {a: u.count(sv) for a, (_, sv) in two_arms(u).items()}
+    z = S.Blocks(u, S.PRESETS["ztri"], sizes, [], counts)
+    assert z.n == 2 and z.keys == [("S1", "chr1", 0), ("S1", "chr2", 0)]                    # isolate x chromosome
+    assert np.array_equal(z.draws(2000, 20261028) @ np.eye(2), np.bincount(
+        (np.random.default_rng(20261028).integers(0, 2, size=(2000, 2)) + 2 * np.arange(2000)[:, None]).ravel(), minlength=4000).reshape(2000, 2))
+    m = S.Blocks(u, S.PRESETS["mouse"], sizes, [], counts)
+    blocks = {("S1", t["chrom"], t["start"] // 5_000_000) for t in truth}
+    for c in counts.values():
+        blocks |= {("S1", ch, p // 5_000_000) for _, ch, p in c["un_pts"]}
+    assert m.n == len(blocks) < 12                                                           # not every block of the 30 Mb contigs
+    ref = np.random.default_rng(20261028).multinomial(m.n, np.full(m.n, 1 / m.n), size=2000).astype(float)   # fam_score.py line 85
+    assert np.array_equal(m.draws(2000, 20261028), ref)
+    assert S.ci(np.arange(1001.0)) == tuple(np.percentile(np.arange(1001.0), [2.5, 97.5]))
+    with pytest.raises(ValueError):
+        S.Blocks(u, S.PRESETS["mouse"], sizes, [])                                          # occupied blocks need the call sets
+
+
+def test_yeast_draw_follows_the_g3_stream():
+    import random
+    samples, chroms = ("S1", "S2", "S3"), ("chrIV", "chrII", "chrX")
+    layer, truth, sizes = spread_world(samples=samples, chroms=chroms)
+    u = S.Unit("u", "SP", layer, truth, set(samples), [])
+    S.STREAM_ORDER.update(names=["S3", "S1", "S2"], chroms=["chrX", "chrIV", "chrII"])
+    try:
+        w = []
+        b = S.Blocks(u, S.PRESETS["yeast"], sizes, w)
+        assert not w and b.n == 9 and b.keys[:3] == [("S3", "chrX", 0), ("S3", "chrIV", 0), ("S3", "chrII", 0)]
+        got = b.draws(40, 20261111)
+        # literal copy of lines 81 to 110 of score_yeast_553_rerun.py (draw part only), 40 draws instead of 10,000
+        rng = random.Random(20261111)
+        NAMES, CHROMS = ["S3", "S1", "S2"], ["chrX", "chrIV", "chrII"]
+        for n in NAMES:
+            for _ in range(40):
+                pick = [rng.choice(CHROMS) for _ in CHROMS]
+        blocks = [(n, c) for n in NAMES for c in CHROMS]
+        ref = np.zeros((40, 9))
+        for d in range(40):
+            for x in [rng.choice(blocks) for _ in blocks]:
+                ref[d, blocks.index(x)] += 1
+        assert np.array_equal(got, ref)
+        assert S.PRESETS["yeast"]["ci"] == "sorted" and S.PRESETS["yeast"]["draws"] == 10000 and S.PRESETS["yeast"]["seed"] == 20261111
+        v = np.arange(10000.0)
+        assert S.ci(v, "sorted") == (v[250], v[9749])
+        with pytest.raises(ValueError):
+            S.STREAM_ORDER.update(names=["S3", "S1"])
+            S.Blocks(u, S.PRESETS["yeast"], sizes, [])
+    finally:
+        S.STREAM_ORDER.update(names=None, chroms=None)
+    w = []                                                                                   # without the lists: sorted order and a warning
+    b = S.Blocks(u, S.PRESETS["yeast"], sizes, w)
+    assert b.keys[0] == ("S1", "chrII", 0) and any("yeast_order_assumed" in x for x in w)
+
+
+def test_species_names_of_the_tables():
+    assert S.preset_for("M. musculus") == "mouse" and S.preset_for("Mus musculus") == "mouse" and S.preset_for("mouse") == "mouse"
+    assert S.preset_for("D. melanogaster") == "fly" and S.preset_for("S. cerevisiae") == "yeast" and S.preset_for("Z. tritici") == "ztri"
+    assert S.preset_for("A. thaliana") == "ath"
+
+
+def test_truth_pad_and_call_pad_in_matching():
+    layer = layer_rows(n=3)                                  # calls at 500000, 510000, 520000
+    truth = truth_rows([("a", 500_000 - 501, False), ("b", 510_000 + 500, False), ("c", 520_000 + 501, False)])
+    sizes = [dict(species="SP", sample="S1", chrom="chr1", length="30000000", scored="1")]
+
+    def tp(**kw):
+        u = S.Unit("u", "SP", layer, truth, {"S1"}, [], **kw)
+        return u.count([])["tp"], u.n_sites
+    assert tp() == (1, 3)                                    # point call, point site: 500 bp matches (b), 501 does not (a, c)
+    assert tp(truth_pad=1) == (2, 3)                         # site [P, P + 1]: the call right of site a is 500 away
+    assert tp(call_pad=1) == (2, 3)                          # call [bL, bL + 1]: the call left of site c is 500 away
+    assert tp(truth_pad=1, call_pad=1) == (3, 3)
+    assert S.PRESETS["fly"]["truth_pad"] == 1 and all(S.PRESETS[k].get("truth_pad", 0) == 0 for k in S.PRESETS if k != "fly")
+    u = S.Unit("u", "SP", layer, truth, {"S1"}, [], truth_pad=1)
+    assert u.sites["S1"][0][1:] == (500_000 - 501, 500_000 - 501)                  # the stored site and its block are not changed
