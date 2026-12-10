@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -73,7 +74,7 @@ def prepare_inputs(d, setting="off"):
 def test_prepare_writes_truth_in_template_order_with_one_to_one_called_flags(tmp_path):
     args = prepare_inputs(tmp_path) + ["--truth-template", str(tmp_path / "tmpl.tsv")]
     assert S.main(args) == 0
-    t = (tmp_path / "prep" / "truth_Sha.tsv").read_text().splitlines()
+    t = (tmp_path / "prep" / "truth_A_thaliana.tsv").read_text().splitlines()
     assert t[0] == "sample\tsite_id\tchrom\tend\tstart\tclass\tcalled"
     rows = [dict(zip(t[0].split("\t"), x.split("\t"))) for x in t[1:]]
     called = {r["site_id"]: r["called"] for r in rows}
@@ -86,7 +87,7 @@ def test_prepare_writes_truth_in_template_order_with_one_to_one_called_flags(tmp
     assert "A. thaliana" in man or man
     run = next(iter(man.values()))["runs"][0]
     assert run["scope_include"] == str((tmp_path / "MASK.bed").resolve()) and not run.get("scope_mask")      # MASK.bed is the scored region
-    assert not (tmp_path / "prep" / "assembly_Sha.tsv").exists()
+    assert not (tmp_path / "prep" / "assembly_A_thaliana.tsv").exists()
     assert (tmp_path / "prep" / "scope_contigs_Sha.txt").read_text().split() == ["Chr1", "Chr2", "Chr3", "Chr4", "Chr5"]
     assert "sha256" in (tmp_path / "prep" / "prepare.md").read_text()
 
@@ -99,15 +100,233 @@ def test_prepare_refuses_a_run_that_is_not_off(tmp_path):
     args = prepare_inputs(tmp_path, setting="on")
     with pytest.raises(SystemExit, match="refused"):
         S.main(args)
-    assert not (tmp_path / "prep").exists() or not (tmp_path / "prep" / "truth_Sha.tsv").exists()
+    assert not (tmp_path / "prep").exists() or not (tmp_path / "prep" / "truth_A_thaliana.tsv").exists()
 
 
 def test_prepare_writes_the_assembly_list_when_given(tmp_path):
     args = prepare_inputs(tmp_path) + ["--assembly", f"Sha={tmp_path / 'asm.tsv'}"]
     S.main(args)
-    a = (tmp_path / "prep" / "assembly_Sha.tsv").read_text().splitlines()
+    a = (tmp_path / "prep" / "assembly_A_thaliana.tsv").read_text().splitlines()
     assert a[0].split("\t")[0] == "sample" and a[1].split("\t")[0] == "Sha"
     assert BF.read_manifest(str(tmp_path / "prep" / "manifest_sealed.tsv"))
+
+
+# ------------------------------------------------------------------------------------------------ prepare: two accessions, library, classes
+def trow(i, c, p, fam):
+    return f"{i}\tsrc\t{c}\t{p}\t{p + 1}\t{fam}\t" + "\t".join(["x"] * 8)
+
+
+def two_accessions(d, species=SP):
+    """Sha (as ``prepare_inputs``) and Kyo of one species in one runs table. The class source is not in the arguments."""
+    prepare_inputs(d)
+    R.write_tsv(d / "fam_k.tsv", ["chrom", "bL", "bR", "status"], [dict(chrom="Chr2", bL=3000, bR=2995, status="ADDED")])
+    runs = [{c: "" for c in BF.MANIFEST_COLUMNS} for _ in range(2)]
+    for r, (acc, ft) in zip(runs, (("Sha", "fam.tsv"), ("Kyo", "fam_k.tsv"))):
+        r.update(sample=acc, run=f"{acc}_R1", family_table=ft, species=species, setting="off")
+    R.write_tsv(d / "runs.tsv", BF.MANIFEST_COLUMNS + ["setting"], runs)
+    (d / "TRUTH_K.tsv").write_text(TRUTH_HEAD + "\n" + "\n".join(trow(*x) for x in (("K1", "Chr2", 3100, "ATREP1"), ("K2", "Chr2", 9000, "ATLINE1_1"))) + "\n")
+    (d / "MASK_K.bed").write_text("Chr2\t0\t100000\n")
+    (d / "asm_k.tsv").write_text("chrom\tstart\tend\tstatus\nChr2\t3000\t3040\tcalled\n")
+    return ["prepare", "--runs", str(d / "runs.tsv"), "--truth", f"Sha={d / 'TRUTH.tsv'}", f"Kyo={d / 'TRUTH_K.tsv'}",
+            "--mask", f"Sha={d / 'MASK.bed'}", f"Kyo={d / 'MASK_K.bed'}", "--species", f"Sha={species}", f"Kyo={species}",
+            "--reference", f"Sha={d / 'ref.fa'}", f"Kyo={d / 'ref.fa'}", "--out", str(d / "prep"), "--contigs", "Chr1", "Chr2"]
+
+
+def rd(path):
+    t = path.read_text().splitlines()
+    return [dict(zip(t[0].split("\t"), x.split("\t"))) for x in t[1:]]
+
+
+def test_two_accessions_of_one_species_give_one_truth_file_and_a_readable_manifest(tmp_path):
+    one = tmp_path / "one"
+    one.mkdir()
+    S.main(prepare_inputs(one))
+    ref = {r["site_id"]: r["called"] for r in rd(one / "prep" / "truth_A_thaliana.tsv")}
+    d = tmp_path / "two"
+    d.mkdir()
+    assert S.main(two_accessions(d) + ["--family-table", str(d / "fams.tsv")]) == 0
+    rows = rd(d / "prep" / "truth_A_thaliana.tsv")
+    assert [r["sample"] for r in rows] == ["Kyo"] * 2 + ["Sha"] * 4                       # accessions sorted by name, file order inside
+    assert {r["site_id"]: r["called"] for r in rows if r["sample"] == "Sha"} == ref       # the flags of a one-accession call
+    assert {r["site_id"]: r["called"] for r in rows if r["sample"] == "Kyo"} == {"K1": "1", "K2": "0"}
+    man = BF.read_manifest(str(d / "prep" / "manifest_sealed.tsv"))
+    assert list(man) == [SP] and len(man[SP]["runs"]) == 2
+    assert man[SP]["truth"].endswith("truth_A_thaliana.tsv") and not man[SP].get("assembly")
+    assert not (d / "prep" / "truth_Sha.tsv").exists()
+    md = (d / "prep" / "prepare.md").read_text()
+    assert "Sha:" in md and "Kyo:" in md and md.count("sha256") >= 2 and "Helitron in scope" in md
+    # the sample column splits the file, as build_features.read_sites does
+    assert {s for s in (r["sample"] for r in rows)} == {"Sha", "Kyo"}
+
+
+def test_assembly_lists_of_both_accessions_give_one_file_and_a_list_for_one_stops(tmp_path):
+    args = two_accessions(tmp_path) + ["--family-table", str(tmp_path / "fams.tsv"), "--assembly", f"Sha={tmp_path / 'asm.tsv'}", f"Kyo={tmp_path / 'asm_k.tsv'}"]
+    S.main(args)
+    a = rd(tmp_path / "prep" / "assembly_A_thaliana.tsv")
+    assert [(r["sample"], r["chrom"]) for r in a] == [("Kyo", "Chr2"), ("Sha", "Chr1")]
+    man = BF.read_manifest(str(tmp_path / "prep" / "manifest_sealed.tsv"))
+    assert man[SP]["assembly"].endswith("assembly_A_thaliana.tsv")
+    d = tmp_path / "half"
+    d.mkdir()
+    args = two_accessions(d) + ["--family-table", str(d / "fams.tsv"), "--assembly", f"Sha={d / 'asm.tsv'}"]
+    with pytest.raises(SystemExit, match="Kyo"):
+        S.main(args)
+    assert not (d / "prep" / "manifest_sealed.tsv").exists()
+
+
+CLASS_TABLE = [  # header class text, class, no-TSD token
+    ("RC/Helitron", "Helitron", True), ("DNA/Helitron", "Helitron", True),
+    ("LTR/DIRS", "other no-TSD (DIRS/Crypton)", True), ("LTR/Ngaro", "other no-TSD (DIRS/Crypton)", True), ("LTR/Viper", "other no-TSD (DIRS/Crypton)", True),
+    ("DNA/Crypton-V", "other no-TSD (DIRS/Crypton)", True),
+    ("LTR/Copia", "LTR/Copia", False), ("LTR/Gypsy", "LTR/Ty3", False), ("LTR/unknown", "LTR/other", False), ("LTR/Pao", "LTR/other", False),
+    ("DNA/DTA", "DNA/hAT", False), ("DNA/hAT-Ac", "DNA/hAT", False), ("DNA/DTC", "DNA/CACTA", False), ("DNA/CMC-EnSpm", "DNA/CACTA", False),
+    ("DNA/DTH", "DNA/Harbinger", False), ("DNA/PIF-Harbinger", "DNA/Harbinger", False), ("DNA/DTM", "DNA/MuDR", False),
+    ("DNA/MULE-MuDR", "DNA/MuDR", False), ("DNA/DTT", "DNA/Mariner", False), ("DNA/TcMar-Tc1", "DNA/Mariner", False),
+    ("MITE/DTA", "MITE", False), ("Unknown", "unclassified", False), ("SINE/tRNA", "SINE", False), ("LINE/L1", "LINE", False),
+    ("PLE/Penelope", "unlabelled", False)]
+
+
+def test_library_headers_give_the_classes_of_the_brief(tmp_path):
+    fa = tmp_path / "lib.fa"
+    fa.write_text("".join(f">fam{i}#{t}\nACGT\n" for i, (t, _, _) in enumerate(CLASS_TABLE)) + ">withdesc#RC/Helitron some description here\nAC\n>bare#Unknown\nA\n")
+    lib = S.read_library(str(fa))
+    names = {"Helitron", "other no-TSD (DIRS/Crypton)"}
+    for i, (t, cls, no_tsd) in enumerate(CLASS_TABLE):
+        assert lib[f"fam{i}"] == cls, t
+        assert SS.is_no_tsd(cls, S.NO_TSD_TOKENS) is no_tsd, t
+    assert lib["withdesc"] == "Helitron" and lib["bare"] == "unclassified" and names
+
+
+def test_library_header_faults(tmp_path):
+    fa = tmp_path / "a.fa"
+    fa.write_text(">fam1\nACGT\n")
+    with pytest.raises(SystemExit, match="no '#'"):
+        S.read_library(str(fa))
+    fa.write_text(">fam1#LTR/Copia\nA\n>fam1#LTR/Gypsy\nA\n")
+    with pytest.raises(SystemExit, match="two class texts"):
+        S.read_library(str(fa))
+    fa.write_text(">fam1#LTR/Copia\nA\n>fam1#LTR/Copia\nC\n")
+    assert S.read_library(str(fa)) == {"fam1": "LTR/Copia"}
+
+
+def heldout(d, species="B. mori", lib=None, helitron=("fam1", "fam3")):
+    """Two accessions of a held-out species. Library: fam1 Helitron, fam2 LTR/Copia, fam3 Helitron."""
+    args = two_accessions(d, species=species)
+    (d / "lib.fa").write_text(lib or ">fam1#RC/Helitron\nA\n>fam2#LTR/Copia\nA\n>fam3#DNA/Helitron desc\nA\n")
+    (d / "TRUTH.tsv").write_text(TRUTH_HEAD + "\n" + "\n".join(trow(*x) for x in (("S1", "Chr1", 1100, "fam1"), ("S2", "Chr1", 1150, "fam2"),
+                                                                                  ("S3", "Chr1", 700000, "fam3"), ("S4", "Chr1", 5000, "fam1"))) + "\n")
+    (d / "TRUTH_K.tsv").write_text(TRUTH_HEAD + "\n" + "\n".join(trow(*x) for x in (("K1", "Chr2", 3100, "fam1"), ("K2", "Chr2", 9000, "fam2"))) + "\n")
+    return args
+
+
+def test_library_classes_reach_the_truth_file(tmp_path):
+    args = heldout(tmp_path) + ["--library", str(tmp_path / "lib.fa")]
+    S.main(args)
+    rows = rd(tmp_path / "prep" / "truth_B_mori.tsv")
+    assert {r["site_id"]: r["class"] for r in rows} == {"S1": "Helitron", "S2": "LTR/Copia", "S3": "Helitron", "S4": "Helitron", "K1": "Helitron", "K2": "LTR/Copia"}
+    md = (tmp_path / "prep" / "prepare.md").read_text()
+    assert "Sha: 4 sites (3 in scope" in md and "2 Helitron in scope" in md and "Kyo: 2 sites (2 in scope" in md and "1 Helitron in scope" in md
+
+
+def test_a_truth_family_that_the_library_lacks_stops(tmp_path):
+    args = heldout(tmp_path, lib=">fam1#RC/Helitron\nA\n") + ["--library", str(tmp_path / "lib.fa")]
+    with pytest.raises(SystemExit, match="family names are not in the library"):
+        S.main(args)
+    assert not (tmp_path / "prep").exists()
+
+
+def test_expect_helitron_passes_on_an_equal_count_and_stops_before_the_manifest(tmp_path):
+    args = heldout(tmp_path) + ["--library", str(tmp_path / "lib.fa")]
+    S.main(args + ["--expect-helitron", "Sha=2", "--expect-helitron", "Kyo=1"])
+    assert (tmp_path / "prep" / "manifest_sealed.tsv").exists()
+    d = tmp_path / "bad"
+    d.mkdir()
+    args = heldout(d) + ["--library", str(d / "lib.fa"), "--expect-helitron", "Sha=2", "--expect-helitron", "Kyo=2"]
+    with pytest.raises(SystemExit, match="Kyo has 1 Helitron"):
+        S.main(args)
+    assert not (d / "prep" / "manifest_sealed.tsv").exists() and not (d / "prep" / "truth_B_mori.tsv").exists()
+    with pytest.raises(SystemExit, match="expect-helitron"):
+        S.main(heldout(d) + ["--library", str(d / "lib.fa"), "--expect-helitron", "Nope=2"])
+
+
+def test_two_references_in_one_call_stop(tmp_path):
+    args = two_accessions(tmp_path) + ["--family-table", str(tmp_path / "fams.tsv")]
+    (tmp_path / "ref2.fa").write_text(">Chr1\nACGT\n")
+    args[args.index(f"Kyo={tmp_path / 'ref.fa'}")] = f"Kyo={tmp_path / 'ref2.fa'}"
+    with pytest.raises(SystemExit, match="one reference per species"):
+        S.main(args)
+    assert not (tmp_path / "prep" / "manifest_sealed.tsv").exists()
+
+
+def test_two_species_in_one_call_stop(tmp_path):
+    args = two_accessions(tmp_path) + ["--family-table", str(tmp_path / "fams.tsv")]
+    args[args.index(f"Kyo={SP}")] = "Kyo=B. mori"
+    with pytest.raises(SystemExit, match="one species per call"):
+        S.main(args)
+    d = tmp_path / "runs"
+    d.mkdir()
+    args = two_accessions(d) + ["--family-table", str(d / "fams.tsv")]
+    rows = (d / "runs.tsv").read_text().splitlines()
+    head = rows[0].split("\t")
+    k = head.index("species")
+    last = rows[2].split("\t")
+    last[k] = "B. mori"
+    (d / "runs.tsv").write_text("\n".join(rows[:2] + ["\t".join(last)]) + "\n")
+    with pytest.raises(SystemExit, match="one species per call"):
+        S.main(args)
+
+
+def test_class_source_follows_the_species(tmp_path):
+    def run(species, which, d):
+        d.mkdir()
+        args = heldout(d, species=species)
+        extra = {"fam": ["--family-table", str(d / "fams.tsv")], "lib": ["--library", str(d / "lib.fa")], "both": ["--family-table", str(d / "fams.tsv"),
+                 "--library", str(d / "lib.fa")], "none": []}[which]
+        return args + extra
+
+    for k, (species, which, msg) in enumerate(((SP, "lib", "takes --family-table"), ("B. mori", "fam", "takes --library"), ("B. rapa", "fam", "takes --library"),
+                                               (SP, "both", "not both"), ("B. mori", "both", "not both"), (SP, "none", "not neither"),
+                                               ("B. rapa", "none", "not neither"), ("Z. tritici", "lib", "unknown species"), ("Z. tritici", "fam", "unknown species"))):
+        d = tmp_path / f"x{k}"
+        args = run(species, which, d)
+        with pytest.raises(SystemExit, match=msg):
+            S.main(args)
+        assert not (d / "prep" / "manifest_sealed.tsv").exists()
+    d = tmp_path / "ok_rapa"
+    S.main(run("B. rapa", "lib", d))
+    assert (d / "prep" / "truth_B_rapa.tsv").exists()
+
+
+def test_classes_gives_the_classes_of_prepare_and_reads_no_run_file(tmp_path):
+    args = heldout(tmp_path) + ["--library", str(tmp_path / "lib.fa")]
+    S.main(args)
+    prep = {r["site_id"]: r["class"] for r in rd(tmp_path / "prep" / "truth_B_mori.tsv")}
+    cargs = ["classes", "--truth", f"Sha={tmp_path / 'TRUTH.tsv'}", f"Kyo={tmp_path / 'TRUTH_K.tsv'}", "--mask", f"Sha={tmp_path / 'MASK.bed'}",
+             f"Kyo={tmp_path / 'MASK_K.bed'}", "--species", "Sha=B. mori", "Kyo=B. mori", "--contigs", "Chr1", "Chr2", "--library", str(tmp_path / "lib.fa"),
+             "--out", str(tmp_path / "cls")]
+    assert S.main(cargs) == 0
+    rows = rd(tmp_path / "cls" / "classes.tsv")
+    assert list(rows[0]) == ["accession", "class", "sites_in_scope", "no_tsd"]
+    by = {(r["accession"], r["class"]): (int(r["sites_in_scope"]), r["no_tsd"]) for r in rows}
+    # the same classes as prepare: Sha has S1, S3, S4 (class Helitron; S4 lies outside the scored windows) and S2 (LTR/Copia)
+    assert by == {("Sha", "Helitron"): (2, "yes"), ("Sha", "LTR/Copia"): (1, "no"), ("Kyo", "Helitron"): (1, "yes"), ("Kyo", "LTR/Copia"): (1, "no")}
+    for acc, cls in ((a, c) for a, c in by):
+        assert cls in set(prep.values())
+    md = (tmp_path / "cls" / "classes.md").read_text()
+    assert "Sha: 4 sites, 3 in scope, 2 Helitron in scope." in md and "sha256" in md
+    with pytest.raises(SystemExit):                    # a run table is not an argument of classes
+        S.main(cargs + ["--runs", str(tmp_path / "runs.tsv")])
+    # and the classes subcommand stops on the same faults
+    bad = cargs[:-2] + ["--family-table", str(tmp_path / "fams.tsv"), "--out", str(tmp_path / "cls2")]
+    with pytest.raises(SystemExit):
+        S.main(bad)
+
+
+def test_two_accession_truth_file_is_split_by_the_sample_column(tmp_path):
+    """The feature code reads the manifest and splits the truth file by its sample column."""
+    assert S.main(two_accessions(tmp_path) + ["--family-table", str(tmp_path / "fams.tsv")]) == 0
+    man = BF.read_manifest(str(tmp_path / "prep" / "manifest_sealed.tsv"))
+    assert set(BF.read_sites(man[SP]["truth"])) == {"Sha", "Kyo"}
 
 
 # ------------------------------------------------------------------------------------------------ tool files
@@ -360,3 +579,29 @@ def test_two_accessions_give_a_pooled_unit_with_tool_far_and_newends(tmp_path):
     assert md.index("S1+S2 pooled") < md.index("- S1: ")
     ne = (d / "out" / "P7_SEALED_x_newends.tsv").read_text()
     assert ne.count("S1+S2 pooled") == 4
+
+
+def test_manifest_of_two_accessions_goes_through_objective_layer(tmp_path):
+    """The toy world of conftest, twice (Sha and Kyo): the manifest that prepare writes is read by ``objective.py layer`` (no real data)."""
+    from conftest import build_world
+
+    runs = []
+    for acc in ("Sha", "Kyo"):
+        w = build_world(tmp_path / acc)
+        d = w["dir"]
+        (d / "TRUTH.tsv").write_text(TRUTH_HEAD + "\n" + "\n".join(trow(*x) for x in (("T1", "chr1", 1100, "ATREP1"), ("T2", "chr1", 2100, "ATREP2"))) + "\n")
+        (d / "MASK.bed").write_text("chr1\t0\t6000\nchr2\t0\t2800\n")
+        r = {c: "" for c in BF.MANIFEST_COLUMNS}
+        r.update(species=SP, sample=acc, run=f"{acc}_R1", reference=str(d / "ref.fa"), places=str(d / "places.tsv"), segments=str(d / "segs.fa"),
+                 family_table=str(d / "family.tsv"), setting="off")
+        runs.append(r)
+    R.write_tsv(tmp_path / "runs.tsv", BF.MANIFEST_COLUMNS + ["setting"], runs)
+    (tmp_path / "fams.tsv").write_text(FAM_TABLE)
+    args = ["prepare", "--runs", str(tmp_path / "runs.tsv"), "--truth", *[f"{a}={tmp_path / a / 'TRUTH.tsv'}" for a in ("Sha", "Kyo")],
+            "--mask", *[f"{a}={tmp_path / a / 'MASK.bed'}" for a in ("Sha", "Kyo")], "--species", f"Sha={SP}", f"Kyo={SP}",
+            "--reference", *[f"{a}={tmp_path / 'Sha' / 'ref.fa'}" for a in ("Sha", "Kyo")], "--contigs", "chr1", "chr2",
+            "--family-table", str(tmp_path / "fams.tsv"), "--out", str(tmp_path / "prep")]
+    assert S.main(args) == 0
+    assert O.main(["layer", "--manifest", str(tmp_path / "prep" / "manifest_sealed.tsv"), "--out", str(tmp_path / "layer")]) == 0
+    truth = O.read_truth_scoped(str(tmp_path / "layer" / "truth_scoped.tsv.gz")) if (tmp_path / "layer" / "truth_scoped.tsv.gz").exists() else []
+    assert {r["sample"] for r in truth} >= {"Sha", "Kyo"}

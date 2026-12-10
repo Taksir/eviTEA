@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
 """The sealed look (analysis freeze v4, sections 12.3 step 4, 12.4, 12.5 and table T15).
 
-``prepare`` (step 4.1): per accession, the truth table in the format of the feature manifest, the assembly insertion list when the truth
-build kept one, and ``manifest_sealed.tsv``. Inputs per accession: ``TRUTH.tsv``, ``MASK.bed``, the optional assembly list, and one manifest-
-format table that names the "off" runs (``--runs``: the columns of ``build_features.MANIFEST_COLUMNS`` for the run files, plus a column
-``setting``). A run whose ``setting`` is not "off" stops the script: the setting "on" is stored and never scored. ``called`` = one-to-one
-matching (``objective.match_one_to_one``, 500 bp) of the current calls of the accession (family-table status ADDED or NEAR_EVITEA, in scope)
-to the in-scope sites. Scope = the accession's own ``MASK.bed`` as the list of scored windows (the ``scope_include`` file of the manifest, as for Cvi-0: despite its
-name it is not a mask) and the contigs of ``--contigs`` (default Chr1 to Chr5; written as ``scope_contigs_<acc>.txt``). The class of a site comes
-from the ``family`` column of ``TRUTH.tsv`` by the P2b rule, with ``--family-table`` (``ath_Cvi0_te_families.tsv``); the site is the point
-start = end = the truth start. Species names select the presets: "A. thaliana", "B. rapa", "B. mori". With ``--truth-template`` or
-``--assembly-template`` (a Cvi-0 file of ``data/features_inputs/``) the new files take that file's column order.
+``prepare`` (step 4.1): one species per call. One truth file ``truth_<tag>.tsv`` (the tag is the species name with each run of characters that
+are not letters or digits turned into "_": ``A_thaliana``, ``B_rapa``, ``B_mori``) with the rows of every accession (the ``sample`` column
+tells them apart), the assembly insertion list ``assembly_<tag>.tsv`` when the truth build kept one (all accessions or none), and
+``manifest_sealed.tsv``. Inputs per accession: ``TRUTH.tsv``, ``MASK.bed``, the optional assembly list, and one manifest-format table that
+names the "off" runs (``--runs``: the columns of ``build_features.MANIFEST_COLUMNS`` for the run files, plus a column ``setting``). A run whose
+``setting`` is not "off" stops the script: the setting "on" is stored and never scored. ``called`` = one-to-one matching
+(``objective.match_one_to_one``, 500 bp) of the current calls of the accession (family-table status ADDED or NEAR_EVITEA, in scope) to the in-scope
+sites. Scope = the accession's own ``MASK.bed`` as the list of scored windows (the ``scope_include`` file of the manifest, as for Cvi-0: despite its
+name it is not a mask) and the contigs of ``--contigs`` (default Chr1 to Chr5; written as ``scope_contigs_<acc>.txt``; one list per call, so one call
+per species). The class of a site comes from the ``family`` column of ``TRUTH.tsv``. "A. thaliana" takes ``--family-table``
+(``ath_Cvi0_te_families.tsv``, the P2b rule). "B. rapa" and "B. mori" take ``--library`` (``truth_lib.fa``, freeze 12.5): the header
+``>name#Class/Superfamily`` gives the class (``library_class``), and a family that the library lacks stops the script. The site is the point
+start = end = the truth start. ``--expect-helitron ACC=n`` stops the script (before it writes anything) when the Helitron sites in scope of the
+accession differ from n. With ``--truth-template`` or ``--assembly-template`` (a Cvi-0 file of ``data/features_inputs/``) the new files take
+that file's column order.
+
+``classes``: the class and the sites in scope of every accession of one species (``classes.tsv``, ``classes.md``). Same functions as ``prepare``;
+it reads no run file and no call.
 
 ``score`` (step 4.4, once): the arms current, junction check only, the hand rule and the chosen learned gate, scored with the machinery of
 ``score_arms.py`` (``Unit``, ``Blocks``, the draw matrix W of the preset, ``f1_draws``, ``ci``, ``tier``). Units: each accession and the
@@ -39,6 +47,7 @@ import argparse
 import copy
 import datetime
 import json
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -105,6 +114,99 @@ def called_flags(calls: list[tuple], sites: list[tuple]) -> list[int]:
     return [int(j in hit) for j in range(len(sites))]
 
 
+LIBRARY_NO_TSD_SUPERFAMILIES = {"dirs", "ngaro", "viper"}
+TIR_CODES = {"dta": "hAT", "dtc": "CACTA", "dth": "Harbinger", "dtm": "Mutator", "dtt": "Tc1-Mariner"}
+NO_TSD_TOKENS = {"helitron", "crypton", "dirs", "ngaro", "viper"}
+FAMILY_TABLE_SPECIES = {MAIN_SPECIES}
+
+
+def species_tag(species: str) -> str:
+    """File tag of a species: each run of characters that are not letters or digits becomes "_", with no "_" at the end ("A. thaliana" -> A_thaliana)."""
+    return re.sub(r"[^A-Za-z0-9]+", "_", species).rstrip("_")
+
+
+def library_class(class_text: str) -> str:
+    """Class of a label-library header (freeze 12.5). ``class_text`` is the part of the header after the first "#" (Class/Superfamily)."""
+    cls, _, sup = class_text.partition("/")
+    if sup.split("-")[0].lower() in LIBRARY_NO_TSD_SUPERFAMILIES:
+        return "other no-TSD (DIRS/Crypton)"
+    sup = TIR_CODES.get(sup.lower(), sup)
+    return SS.norm_class(cls, sup, "")
+
+
+def read_library(path: str) -> dict[str, str]:
+    """``truth_lib.fa`` -> family name -> class. The name is the header text up to the first space or tab, cut at the first "#"; the part after the
+    "#" is the class text (``library_class``). A header with no "#" stops, and so does one name with two different class texts."""
+    texts: dict[str, str] = {}
+    out: dict[str, str] = {}
+    with L.open_text(path) as fh:
+        for line in fh:
+            if not line.startswith(">"):
+                continue
+            tok = line[1:].strip().split(None, 1)
+            tok = tok[0] if tok else ""
+            if "#" not in tok:
+                raise SystemExit(f"{path}: the header {line.rstrip()!r} has no '#' (name#Class/Superfamily)")
+            name, text = tok.split("#", 1)
+            if not name:
+                raise SystemExit(f"{path}: the header {line.rstrip()!r} has no family name")
+            if name in texts and texts[name] != text:
+                raise SystemExit(f"{path}: the family {name} has two class texts: {texts[name]!r} and {text!r}")
+            texts[name] = text
+            out[name] = library_class(text)
+    if not out:
+        raise SystemExit(f"{path}: no FASTA header found")
+    return out
+
+
+def class_source(inp: R.Inputs, species: str, family_table: str | None, library: str | None) -> tuple[dict[str, str], bool]:
+    """(family -> class map, strict). A. thaliana takes the family table (P2b rule, name rule as a fallback); B. rapa and B. mori take the library
+    (strict: a family that the library lacks stops the script)."""
+    if bool(family_table) == bool(library):
+        raise SystemExit("give --family-table or --library, one of them (not both, not neither)")
+    if species in FAMILY_TABLE_SPECIES:
+        if not family_table:
+            raise SystemExit(f"{species} takes --family-table, not --library")
+        return SS.read_family_map(inp.path(family_table)), False
+    if species in HELD_OUT_SPECIES:
+        if not library:
+            raise SystemExit(f"{species} takes --library, not --family-table")
+        return read_library(inp.path(library)), True
+    raise SystemExit(f"unknown species {species!r}: use one of {sorted(FAMILY_TABLE_SPECIES | HELD_OUT_SPECIES)}")
+
+
+def one_species(accs: list[str], species_of: dict[str, str]) -> str:
+    for acc in accs:
+        if acc not in species_of:
+            raise SystemExit(f"no --species for accession {acc}")
+    names = sorted({species_of[acc] for acc in accs})
+    if len(names) != 1:
+        raise SystemExit(f"one species per call; got {names} (accessions: {', '.join(f'{x}={species_of[x]}' for x in accs)})")
+    return names[0]
+
+
+def load_sites(inp: R.Inputs, acc: str, truth: str, mask: str, contigs: list[str], fam_map: dict[str, str], strict: bool) -> tuple[list[dict], list[bool], dict]:
+    """Sites of one accession with their class and in-scope flag. With a library (``strict``) every family of ``truth`` must be in it."""
+    truth = inp.path(truth)
+    if strict:
+        fams = [SS.pick(r, "family") for r in O._read_tsv_rows(truth)]
+        if any(f is None for f in fams):
+            raise SystemExit(f"{truth}: the class comes from the family column and the file has none")
+        missing = sorted({f for f in fams if f not in fam_map})
+        if missing:
+            raise SystemExit(f"{truth}: {len(missing)} family names are not in the library ({sum(f not in fam_map for f in fams)} sites). "
+                             f"First 10: {', '.join(missing[:10])}")
+    sc = dict(contigs=set(contigs), include=L.read_bed(inp.path(mask)), mask=None)
+    sites = SS.read_sealed_truth(truth, acc, fam_map)
+    ins = [BF.in_scope(sc, s["chrom"], s["start"]) for s in sites]
+    return sites, ins, sc
+
+
+def helitron_in_scope(sites: list[dict], ins: list[bool]) -> int:
+    ht = PT.helitron_total({s["cls"] for s in sites})
+    return sum(1 for s, i in zip(sites, ins) if i and s["cls"] in ht)
+
+
 def prepare(a) -> dict:
     inp = R.Inputs()
     head, runs = read_header_rows(inp.path(a.runs))
@@ -112,22 +214,40 @@ def prepare(a) -> dict:
     accs = sorted({r["sample"] for r in runs})
     paths = {k: dict(kv.split("=", 1) for kv in getattr(a, k)) for k in ("truth", "mask", "assembly", "species", "reference")}
     contigs = list(a.contigs)
-    fam_map = SS.read_family_map(inp.path(a.family_table)) if a.family_table else None
-    out = Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
-    t_head = template_header(a.truth_template, ["sample", "chrom", "start", "end", "site_id", "class", "called"])
-    a_head = template_header(a.assembly_template, ["sample", "chrom", "start", "end"])
-    lines, man_rows = [], []
-    base = Path(a.runs).resolve().parent
+    species = one_species(accs, paths["species"])
+    run_species = sorted({r.get("species", "").strip() for r in runs if r.get("species", "").strip()})
+    if len(run_species) > 1:
+        raise SystemExit(f"one species per call; the runs table has the species {run_species}")
     for acc in accs:
-        for k in ("truth", "mask", "species", "reference"):
+        for k in ("truth", "mask", "reference"):
             if acc not in paths[k]:
                 raise SystemExit(f"prepare: no --{k} for accession {acc}")
-        species = paths["species"][acc]
-        scope_file = out / f"scope_contigs_{acc}.txt"
-        scope_file.write_text("\n".join(contigs) + "\n", encoding="utf-8")
-        sc = dict(contigs=set(contigs), include=L.read_bed(inp.path(paths["mask"][acc])), mask=None)
-        sites = SS.read_sealed_truth(inp.path(paths["truth"][acc]), acc, fam_map)
+    names = [r.get("run", "") for r in runs]
+    dup = sorted({x for x in names if names.count(x) > 1})
+    if dup:
+        raise SystemExit(f"prepare: a run name is used twice in the runs table ({dup}); build_features.read_manifest needs one name per run of a species, "
+                         "also across accessions (for example Sha_R1 and Kyo_R1)")
+    refs = sorted({str(Path(paths["reference"][acc]).resolve()) for acc in accs})
+    if len(refs) != 1:
+        raise SystemExit(f"prepare: one reference per species (build_features.read_manifest reads it at the species level); got {refs}")
+    fam_map, strict = class_source(inp, species, a.family_table, a.library)
+    no_asm = [acc for acc in accs if not paths["assembly"].get(acc)]
+    if no_asm and len(no_asm) != len(accs):
+        raise SystemExit(f"prepare: assembly lists are all or none per species; no --assembly for: {', '.join(no_asm)}")
+    expect = {}
+    for kv in a.expect_helitron:
+        k, _, v = kv.partition("=")
+        if k not in accs or not v.strip().isdigit():
+            raise SystemExit(f"--expect-helitron {kv!r}: use ACC=n with an accession of the runs table ({', '.join(accs)})")
+        expect[k] = int(v)
+    tag = species_tag(species)
+    t_head = template_header(a.truth_template, ["sample", "chrom", "start", "end", "site_id", "class", "called"])
+    a_head = template_header(a.assembly_template, ["sample", "chrom", "start", "end"])
+    base = Path(a.runs).resolve().parent
+    trows_all, arows_all, lines, per_acc, hel = [], [], [], {}, {}
+    asm_cols = None
+    for acc in accs:
+        sites, ins, sc = load_sites(inp, acc, paths["truth"][acc], paths["mask"][acc], contigs, fam_map, strict)
         calls = []
         for r in runs:
             if r["sample"] != acc:
@@ -136,35 +256,84 @@ def prepare(a) -> dict:
             for fr in O._read_tsv_rows(inp.path(fam)):
                 if fr.get("status") in O.CALL_STATUSES and BF.in_scope(sc, fr["chrom"], int(fr["bL"])):
                     calls.append((fr["chrom"], *L.call_span(fr["bL"], fr.get("bR"))) if L.call_interval_species(species) else (fr["chrom"], int(fr["bL"])))
-        ins = [BF.in_scope(sc, s["chrom"], s["start"]) for s in sites]
         flags = [0] * len(sites)
         sel = [i for i, x in enumerate(ins) if x]
         for i, f in zip(sel, called_flags(calls, [(sites[i]["chrom"], sites[i]["start"], sites[i]["end"]) for i in sel])):
             flags[i] = f
-        trows = [dict(sample=acc, chrom=s["chrom"], start=s["start"], end=s["end"], site_id=s["site_id"], **{"class": s["cls"]}, called=flags[i])
-                 for i, s in enumerate(sites)]
-        R.write_tsv(out / f"truth_{acc}.tsv", t_head, [{c: r.get(c, "") for c in t_head} for r in trows])
-        asm_name = ""
-        if paths["assembly"].get(acc):
+        trows_all += [dict(sample=acc, chrom=s["chrom"], start=s["start"], end=s["end"], site_id=s["site_id"], **{"class": s["cls"]}, called=flags[i])
+                      for i, s in enumerate(sites)]
+        if not no_asm:
             ah, arows = read_header_rows(inp.path(paths["assembly"][acc]))
-            cols = [c for c in a_head if c in ah or c == "sample"] if a.assembly_template else (["sample"] + [c for c in ah if c != "sample"])
-            R.write_tsv(out / f"assembly_{acc}.tsv", cols, [dict(r, sample=acc) for r in arows])
-            asm_name = f"assembly_{acc}.tsv"
-        lines.append(f"{acc}: {len(sites)} sites ({sum(ins)} in scope, {sum(flags)} called), {len(calls)} current calls in scope, "
-                     f"assembly list {'written' if asm_name else 'none (no middle level)'}.")
+            cols = [c for c in ah if c != "sample"]
+            if asm_cols is not None and set(cols) != set(asm_cols[1]):
+                raise SystemExit(f"prepare: the assembly lists have different columns ({asm_cols[0]}: {asm_cols[1]}; {acc}: {cols})")
+            asm_cols = asm_cols or (acc, cols)
+            arows_all += [dict(r, sample=acc) for r in arows]
+        hel[acc] = helitron_in_scope(sites, ins)
+        per_acc[acc] = len(sites)
+        lines.append(f"{acc}: {len(sites)} sites ({sum(ins)} in scope, {sum(flags)} called, {hel[acc]} Helitron in scope), {len(calls)} current calls in scope, "
+                     f"assembly list {'none (no middle level)' if no_asm else 'written'}.")
+    for acc, n in expect.items():
+        if hel[acc] != n:
+            raise SystemExit(f"prepare: {acc} has {hel[acc]} Helitron sites in scope, expected {n}; nothing was written")
+    # everything is checked: write
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    truth_name = f"truth_{tag}.tsv"
+    asm_name = "" if no_asm else f"assembly_{tag}.tsv"
+    R.write_tsv(out / truth_name, t_head, [{c: r.get(c, "") for c in t_head} for r in trows_all])
+    if asm_name:
+        cols = [c for c in a_head if c in asm_cols[1] or c == "sample"] if a.assembly_template else (["sample"] + asm_cols[1])
+        R.write_tsv(out / asm_name, cols, arows_all)
+    man_rows = []
+    for acc in accs:
+        scope_file = out / f"scope_contigs_{acc}.txt"
+        scope_file.write_text("\n".join(contigs) + "\n", encoding="utf-8")
         for r in runs:
             if r["sample"] != acc:
                 continue
             m = {c: r.get(c, "") for c in BF.MANIFEST_COLUMNS}
-            m.update(species=species, reference=paths["reference"][acc], truth=f"truth_{acc}.tsv", assembly=asm_name,
+            m.update(species=species, reference=paths["reference"][acc], truth=truth_name, assembly=asm_name,
                      scope_mask="", scope_contigs=scope_file.name, scope_include=str(Path(paths["mask"][acc]).resolve()))
             man_rows.append(m)
     # the species-level paths must agree between the runs of a species (read_manifest checks it)
     R.write_tsv(out / "manifest_sealed.tsv", BF.MANIFEST_COLUMNS, man_rows)
     BF.read_manifest(str(out / "manifest_sealed.tsv"))
-    R.write_md(out / "prepare.md", "Sealed look: prepare", lines + ["The setting 'on' was not read."], inp)
+    R.write_md(out / "prepare.md", "Sealed look: prepare", [f"Species: {species}. Truth file: {truth_name}. Assembly file: {asm_name or 'none'}.", ""] + lines
+               + ["The setting 'on' was not read."], inp)
     print("\n".join(lines))
     return dict(accessions=accs, lines=lines)
+
+
+def classes(a) -> dict:
+    """``classes``: the class of every truth site and the count of sites in scope, per accession. Reads no run file and no call. It uses the same
+    functions as ``prepare`` (``one_species``, ``class_source``, ``load_sites``)."""
+    inp = R.Inputs()
+    paths = {k: dict(kv.split("=", 1) for kv in getattr(a, k)) for k in ("truth", "mask", "species")}
+    accs = sorted(paths["truth"])
+    for acc in accs:
+        if acc not in paths["mask"]:
+            raise SystemExit(f"classes: no --mask for accession {acc}")
+    species = one_species(accs, paths["species"])
+    fam_map, strict = class_source(inp, species, a.family_table, a.library)
+    contigs = list(a.contigs)
+    names = {t for t in NO_TSD_TOKENS}
+    rows, lines = [], []
+    for acc in accs:
+        sites, ins, _ = load_sites(inp, acc, paths["truth"][acc], paths["mask"][acc], contigs, fam_map, strict)
+        count_all, count_in = defaultdict(int), defaultdict(int)
+        for s, i in zip(sites, ins):
+            count_all[s["cls"]] += 1
+            count_in[s["cls"]] += int(i)
+        for c in sorted(count_all):
+            rows.append(dict(accession=acc, **{"class": c}, sites_in_scope=count_in[c], no_tsd="yes" if SS.is_no_tsd(c, names) else "no"))
+        lines.append(f"{acc}: {len(sites)} sites, {sum(ins)} in scope, {helitron_in_scope(sites, ins)} Helitron in scope.")
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    R.write_tsv(out / "classes.tsv", ["accession", "class", "sites_in_scope", "no_tsd"], rows)
+    R.write_md(out / "classes.md", "Sealed look: classes", [f"Species: {species}. Contigs: {', '.join(contigs)}."] + lines, inp)
+    print("\n".join(lines))
+    return dict(accessions=accs, rows=rows, lines=lines)
 
 
 # ------------------------------------------------------------------------------------------------ tool calls
@@ -503,14 +672,24 @@ def main(argv=None) -> int:
     p.add_argument("--runs", required=True, help="manifest-format table of the 'off' runs with a column setting")
     p.add_argument("--truth", nargs="+", required=True, help="ACC=TRUTH.tsv")
     p.add_argument("--mask", nargs="+", required=True, help="ACC=MASK.bed (despite its name, the SCORED windows of the accession)")
-    p.add_argument("--family-table", default=None, help="ath_Cvi0_te_families.tsv: class of a truth family by the P2b rule")
+    p.add_argument("--family-table", default=None, help="A. thaliana only: ath_Cvi0_te_families.tsv, the class of a truth family by the P2b rule")
+    p.add_argument("--library", default=None, help="B. rapa and B. mori only: truth_lib.fa, the class of a family from its header (name#Class/Superfamily)")
+    p.add_argument("--expect-helitron", action="append", default=[], help="ACC=n (repeatable): stop when the Helitron sites in scope differ")
     p.add_argument("--assembly", nargs="*", default=[], help="ACC=assembly list (20 bp or more, all statuses)")
-    p.add_argument("--species", nargs="+", required=True, help="ACC=A. thaliana | B. rapa | B. mori")
+    p.add_argument("--species", nargs="+", required=True, help="ACC=A. thaliana | B. rapa | B. mori (one species per call)")
     p.add_argument("--reference", nargs="+", required=True, help="ACC=reference FASTA")
     p.add_argument("--contigs", nargs="+", default=DEFAULT_CONTIGS)
     p.add_argument("--truth-template", default=None, help="a Cvi-0 truth file (column order)")
     p.add_argument("--assembly-template", default=None, help="a Cvi-0 assembly file (column order)")
     p.add_argument("--out", required=True)
+    c = sub.add_parser("classes", help="class counts of sealed truth files; no run file, no call")
+    c.add_argument("--truth", nargs="+", required=True, help="ACC=TRUTH.tsv")
+    c.add_argument("--mask", nargs="+", required=True, help="ACC=MASK.bed (the scored windows)")
+    c.add_argument("--species", nargs="+", required=True, help="ACC=A. thaliana | B. rapa | B. mori (one species per call)")
+    c.add_argument("--contigs", nargs="+", default=DEFAULT_CONTIGS)
+    c.add_argument("--family-table", default=None)
+    c.add_argument("--library", default=None)
+    c.add_argument("--out", required=True)
     s = sub.add_parser("score")
     s.add_argument("--rows", nargs="+", required=True)
     s.add_argument("--layer", required=True)
@@ -534,6 +713,8 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.cmd == "prepare":
         prepare(a)
+    elif a.cmd == "classes":
+        classes(a)
     else:
         score(a)
     return 0

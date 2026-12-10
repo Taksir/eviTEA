@@ -23,7 +23,7 @@ Scripts written to the analysis freeze v4 PRE-FREEZE file (sections 4 to 10 and 
 | `choose_arm.py` | Phase 5 step 5, table T11: M of each learned gate (mean of split A and B candidate-row F1, 4 decimals, halves up), the CNN only when the gap is at least .0100. Writes `choice.json`. |
 | `apply_frozen.py` | `freeze` (Phase 5 step 6) and `apply` (sealed look step 4.3): hashes of the final fits, then the frozen gates on the sealed rows. |
 | `sealed_subsets.py` | Look steps 2 and 3: the Far sites (more than 500 bp from every Cvi-0 point), the New ends clusters (seed 20261218, cap 200), the no-TSD flag. |
-| `sealed_score.py` | `prepare` (step 4.1) and `score` (step 4.4): the look per accession and pooled, tool lines, Far and New ends reports, per-class table, T15. |
+| `sealed_score.py` | `prepare` (step 4.1, one species per call, one truth and one assembly file per species), `classes` (class counts, no run file) and `score` (step 4.4): the look per accession and pooled, tool lines, Far and New ends reports, per-class table, T15. |
 | `organelle_check.py` | Table T8: lseg and rseg of admitted rows against the organelle genomes (megablast, pident 90 or more over 50% of the query). |
 | `h3_test.py` | Table T9: the H3 test (A. thaliana rows, `ath` preset seed 20261210). |
 | `shortcut_check.py` | Table T10: Spearman correlations, the refit without the flagged features, the label shuffle (seed 20261215). |
@@ -99,7 +99,7 @@ Order of use (arguments are in each script's module text; every script writes TS
 3. `apply_frozen.py freeze` (step 6), then the section 15 hashes.
 4. The look: `sealed_subsets.py far`, `sealed_score.py prepare`, `sealed_subsets.py newends`, `apply_frozen.py apply`, `sealed_score.py score` (once).
 
-`sealed_score.py prepare` refuses any run whose `setting` is not `off`. No script reads `data/sealed_sha_kyo/` or `data/heldout_species/` in tests.
+`sealed_score.py prepare` refuses any run whose `setting` is not `off`. It takes one species per call: `--family-table` for A. thaliana, `--library` (`truth_lib.fa`) for B. rapa and B. mori; `--expect-helitron ACC=n` stops it when a Helitron count in scope differs. The runs table needs one run name per run across the accessions of a species, and one reference path per species. `sealed_score.py classes` writes the class counts of the same inputs and reads no run file. No script reads `data/sealed_sha_kyo/` or `data/heldout_species/` in tests.
 
 ## What the Part 3 scripts decide (where the freeze file or the brief is silent)
 
