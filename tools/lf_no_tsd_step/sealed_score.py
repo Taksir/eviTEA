@@ -6,8 +6,10 @@ build kept one, and ``manifest_sealed.tsv``. Inputs per accession: ``TRUTH.tsv``
 format table that names the "off" runs (``--runs``: the columns of ``build_features.MANIFEST_COLUMNS`` for the run files, plus a column
 ``setting``). A run whose ``setting`` is not "off" stops the script: the setting "on" is stored and never scored. ``called`` = one-to-one
 matching (``objective.match_one_to_one``, 500 bp) of the current calls of the accession (family-table status ADDED or NEAR_EVITEA, in scope)
-to the in-scope sites. Scope = the accession's own ``MASK.bed`` as the mask and the contigs of ``--contigs`` (default Chr1 to Chr5; written as
-``scope_contigs_<acc>.txt``). Species names select the presets: "A. thaliana", "B. rapa", "B. mori". With ``--truth-template`` or
+to the in-scope sites. Scope = the accession's own ``MASK.bed`` as the list of scored windows (the ``scope_include`` file of the manifest, as for Cvi-0: despite its
+name it is not a mask) and the contigs of ``--contigs`` (default Chr1 to Chr5; written as ``scope_contigs_<acc>.txt``). The class of a site comes
+from the ``family`` column of ``TRUTH.tsv`` by the P2b rule, with ``--family-table`` (``ath_Cvi0_te_families.tsv``); the site is the point
+start = end = the truth start. Species names select the presets: "A. thaliana", "B. rapa", "B. mori". With ``--truth-template`` or
 ``--assembly-template`` (a Cvi-0 file of ``data/features_inputs/``) the new files take that file's column order.
 
 ``score`` (step 4.4, once): the arms current, junction check only, the hand rule and the chosen learned gate, scored with the machinery of
@@ -58,8 +60,8 @@ HELD_OUT_SPECIES = {"B. rapa", "B. mori"}
 MAIN_SPECIES = "A. thaliana"
 TOOLS = {"temp2": "TEMP2 default", "temp2_ge5": "TEMP2 support>=5", "teforest": "TEforest"}
 TEMP2_DEFAULT_CLASSES = {"1p1", "2p"}
-TEMP2_CLASS_COLUMNS = ("classification", "class", "type", "category", "insertion_type")
-SUPPORT_COLUMNS = ("support", "total_support", "reads", "n_support", "supporting_reads")
+TEMP2_CLASS_COLUMNS = ("Type", "classification", "class", "type", "category", "insertion_type")
+SUPPORT_COLUMNS = ("SupportReads", "support", "total_support", "reads", "n_support", "supporting_reads")
 FAR_BP = SS.FAR_BP
 LINE_COLS = ["section", "report", "unit", "species", "preset", "name", "kind", "admitted", "survived", "calls", "sites", "tp", "precision", "recall",
              "f1", "f1_lo", "f1_hi", "a", "b", "diff", "lo", "hi", "tier", "prec_diff", "rec_diff", "blocks", "draws", "seed"]
@@ -110,6 +112,7 @@ def prepare(a) -> dict:
     accs = sorted({r["sample"] for r in runs})
     paths = {k: dict(kv.split("=", 1) for kv in getattr(a, k)) for k in ("truth", "mask", "assembly", "species", "reference")}
     contigs = list(a.contigs)
+    fam_map = SS.read_family_map(inp.path(a.family_table)) if a.family_table else None
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     t_head = template_header(a.truth_template, ["sample", "chrom", "start", "end", "site_id", "class", "called"])
@@ -123,8 +126,8 @@ def prepare(a) -> dict:
         species = paths["species"][acc]
         scope_file = out / f"scope_contigs_{acc}.txt"
         scope_file.write_text("\n".join(contigs) + "\n", encoding="utf-8")
-        sc = dict(contigs=set(contigs), include=None, mask=L.read_bed(inp.path(paths["mask"][acc])))
-        sites = SS.read_sealed_truth(inp.path(paths["truth"][acc]), acc)
+        sc = dict(contigs=set(contigs), include=L.read_bed(inp.path(paths["mask"][acc])), mask=None)
+        sites = SS.read_sealed_truth(inp.path(paths["truth"][acc]), acc, fam_map)
         calls = []
         for r in runs:
             if r["sample"] != acc:
@@ -154,7 +157,7 @@ def prepare(a) -> dict:
                 continue
             m = {c: r.get(c, "") for c in BF.MANIFEST_COLUMNS}
             m.update(species=species, reference=paths["reference"][acc], truth=f"truth_{acc}.tsv", assembly=asm_name,
-                     scope_mask=str(Path(paths["mask"][acc]).resolve()), scope_contigs=scope_file.name, scope_include="")
+                     scope_mask="", scope_contigs=scope_file.name, scope_include=str(Path(paths["mask"][acc]).resolve()))
             man_rows.append(m)
     # the species-level paths must agree between the runs of a species (read_manifest checks it)
     R.write_tsv(out / "manifest_sealed.tsv", BF.MANIFEST_COLUMNS, man_rows)
@@ -165,54 +168,71 @@ def prepare(a) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------ tool calls
-def _column(head: list[str], names: tuple, given: str | None, what: str, path: str) -> int:
-    if given:
-        if given not in head:
-            raise SystemExit(f"{path}: column {given} not found (columns: {head})")
-        return head.index(given)
-    for n in names:
+def _split(line: str) -> list[str]:
+    line = line.rstrip("\r\n")
+    return line.split("\t") if "\t" in line else line.split()
+
+
+def _find(head: list[str], names: tuple, given: str | None = None) -> int | None:
+    """Index of the first of ``names`` (or of ``given``) in ``head``: an exact match first, then a match that ignores case."""
+    low = [h.lower() for h in head]
+    for n in ((given,) if given else names):
         if n in head:
             return head.index(n)
+        if n.lower() in low:
+            return low.index(n.lower())
+    return None
+
+
+def _column(head: list[str], names: tuple, given: str | None, what: str, path: str) -> int:
+    i = _find(head, names, given)
+    if i is not None:
+        return i
+    if given:
+        raise SystemExit(f"{path}: column {given} not found (columns: {head})")
     raise SystemExit(f"{path}: no {what} column (looked for {list(names)}; columns: {head}). Name it with --temp2-class-col or --support-col.")
 
 
 def read_tool_calls(path: str, kind: str, class_col: str | None = None, support_col: str | None = None) -> list[tuple[str, int, int]]:
-    """Calls (chrom, start, end) of a tool file. A tab file with a header that names chrom, start and end (or a BED without a header).
-    TEMP2 default keeps the classes 1p1 and 2p with no support cutoff, ``temp2_ge5`` keeps support >= 5 (and the same classes: it is the
-    default set with the cutoff), TEforest is read as shipped. Column names that the file does not give need ``class_col`` or ``support_col``."""
+    """Calls (chrom, start, end) of a tool file. The header is the first line when it starts with "#" (TEMP2 ``insertion.bed``:
+    ``#Chr Start End Transposon:Start:End:Strand Frequency Strand Type SupportReads ...``; the "#" is stripped) or when it does not hold two
+    integers in columns 2 and 3; a file with neither is a BED without a header. Column names are matched ignoring case. TEMP2 default keeps
+    the types 1p1 and 2p with no support cutoff (the G3 rule), ``temp2_ge5`` keeps the same rows with SupportReads >= 5 (it can be a fraction),
+    TEforest is read as shipped. Column names that the file does not give need ``class_col`` or ``support_col``."""
     if kind not in TOOLS:
         raise SystemExit(f"unknown tool kind {kind}")
-    rows = []
+    lines = []
     with L.open_text(path) as fh:
         for line in fh:
-            if line.strip() and not line.startswith("#"):
-                rows.append(line.rstrip("\r\n").split("\t"))
-    if not rows:
+            if line.strip():
+                lines.append(line)
+    if not lines:
         return []
-    first = rows[0]
-    has_head = not (len(first) >= 3 and first[1].lstrip("-").isdigit() and first[2].lstrip("-").isdigit())
-    head = [h.strip() for h in first] if has_head else []
-    body = rows[1:] if has_head else rows
+    hash_head = lines[0].startswith("#")
+    rows = [_split(x) for x in lines[1:] if not x.startswith("#")] if hash_head else [_split(x) for x in lines if not x.startswith("#")]
+    if hash_head:
+        has_head, head, body = True, [h.strip() for h in _split(lines[0].lstrip("#"))], rows
+    else:
+        if not rows:
+            return []
+        first = rows[0]
+        has_head = not (len(first) >= 3 and first[1].lstrip("-").isdigit() and first[2].lstrip("-").isdigit())
+        head = [h.strip() for h in first] if has_head else []
+        body = rows[1:] if has_head else rows
 
-    def ix(names, given=None, default=None, what=""):
+    def ix(names, default):
         if has_head:
-            for n in ((given,) if given else names):
-                if n in head:
-                    return head.index(n)
-            if given:
-                raise SystemExit(f"{path}: column {given} not found (columns: {head})")
-            return default
+            i = _find(head, names)
+            return default if i is None else i
         return default
 
-    ic = ix(("chrom", "chr", "contig", "seqname", "chromosome"), default=0)
-    is_ = ix(("start", "begin", "chromStart"), default=1)
-    ie = ix(("end", "stop", "chromEnd"), default=2)
-    if None in (ic, is_, ie):
-        raise SystemExit(f"{path}: no chromosome, start and end columns (columns: {head})")
+    ic = ix(("chrom", "chr", "contig", "seqname", "chromosome"), 0)
+    is_ = ix(("start", "begin", "chromStart"), 1)
+    ie = ix(("end", "stop", "chromEnd"), 2)
     icl = isu = None
     if kind in ("temp2", "temp2_ge5"):
         if not has_head:
-            raise SystemExit(f"{path}: a TEMP2 file needs a header with a class column (1p1, 2p) and a support column")
+            raise SystemExit(f"{path}: a TEMP2 file needs a header with a class column (Type: 1p1, 2p) and a support column (SupportReads)")
         icl = _column(head, TEMP2_CLASS_COLUMNS, class_col, "TEMP2 class", path)
         if kind == "temp2_ge5":
             isu = _column(head, SUPPORT_COLUMNS, support_col, "support", path)
@@ -482,7 +502,8 @@ def main(argv=None) -> int:
     p = sub.add_parser("prepare")
     p.add_argument("--runs", required=True, help="manifest-format table of the 'off' runs with a column setting")
     p.add_argument("--truth", nargs="+", required=True, help="ACC=TRUTH.tsv")
-    p.add_argument("--mask", nargs="+", required=True, help="ACC=MASK.bed")
+    p.add_argument("--mask", nargs="+", required=True, help="ACC=MASK.bed (despite its name, the SCORED windows of the accession)")
+    p.add_argument("--family-table", default=None, help="ath_Cvi0_te_families.tsv: class of a truth family by the P2b rule")
     p.add_argument("--assembly", nargs="*", default=[], help="ACC=assembly list (20 bp or more, all statuses)")
     p.add_argument("--species", nargs="+", required=True, help="ACC=A. thaliana | B. rapa | B. mori")
     p.add_argument("--reference", nargs="+", required=True, help="ACC=reference FASTA")

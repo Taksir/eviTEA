@@ -5,7 +5,8 @@
     Cvi-0 points: every Cvi-0 truth site in scope (its interval), every set (a) row of the Cvi-0 row table (at bL), and the set (b) rows
     with check = 1 in scope (at bL; these are the L7b and L7c rows of section 4.2). A Sha or Kyo site is far when its interval distance to
     every Cvi-0 point is more than 500 bp (``lf_common.interval_gap``, 0 when the intervals overlap). A site counts only when it lies on a
-    scored contig and outside the accession's ``MASK.bed``. N = the far sites of no-TSD classes, Sha and Kyo together. N_cvi = the Cvi-0
+    scored contig and inside the accession's ``MASK.bed``, which lists the SCORED windows (it is the ``scope_include`` file of the feature manifest,
+    as for Cvi-0; despite its name it is not a mask). N = the far sites of no-TSD classes, Sha and Kyo together. N_cvi = the Cvi-0
     no-TSD sites in scope. q = min(1, N / N_cvi). n_rows = round(q x 316), halves up (exact integer arithmetic). A warning is printed when
     N < 100. The no-TSD classes come from ``notes/TSD_BY_CLASS_2026-12-10.md``: the rows whose "TSD expected" is exactly "none" and whose
     check status is "Verified" (Helitron, Crypton, DIRS). A class that is "variable", "unverified" or marked with "?" is not no-TSD.
@@ -28,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import csv
 import json
 import re
 import sys
@@ -86,9 +88,53 @@ def n_rows_for(n: int, n_cvi: int, gate_rows: int = GATE_ROWS_CVI0) -> tuple[flo
 
 
 # ------------------------------------------------------------------------------------------------ truth files
+# ``TRUTH.tsv`` of a Sha or Kyo truth build (written by ``ath_truth_wga.py``) has the columns
+#   truth_id src chr start end family LA TWD TWS RES REP DISP primary families asm_segments how
+# and no class column. The class is looked up from ``family`` by the P2b rule of the Cvi-0 truth (below). ``end`` is start + 1 in that file; the
+# Cvi-0 truth of the feature manifest is the point start = end = the truth position, so the sealed truth is read as that point.
 COLUMN_NAMES = dict(chrom=("chrom", "chr", "contig", "seqname", "chromosome"), start=("start", "begin", "pos", "left"),
-                    end=("end", "stop", "right"), site_id=("site_id", "id", "truth_id", "name"),
-                    cls=("class", "te_class", "superfamily", "family", "type"))
+                    site_id=("site_id", "id", "truth_id", "name"), family=("family",), cls=("class", "te_class"))
+
+
+def norm_class(cls, sub="", name=""):
+    """Class of a TE from its structural class, subtype and family name. Copied unchanged from ``norm_class`` of ``p2b_tables.py`` (P2b: the rule
+    behind the Cvi-0 truth classes of the feature manifest)."""
+    c = (cls or "").strip(); s = (sub or "").strip(); n = (name or "").upper()
+    full = (c + "/" + s).upper() if s and s.lower() not in ("unknown", "na", "") else c.upper()
+    if "HELITRON" in full or "HELITRON" in n or n.startswith("ATREP"):
+        return "Helitron"
+    full = re.sub(r"(_LOWCONF|_LOWCOPY|\?)", "", full)
+    if full.startswith("DIRS") or "CRYPTON" in full: return "other no-TSD (DIRS/Crypton)"
+    if full.startswith("LTR"):
+        if "COPIA" in full: return "LTR/Copia"
+        if "GYPSY" in full or "TY3" in full: return "LTR/Ty3"
+        return "LTR/other"
+    if full.startswith("LINE") or full.startswith("NONLTR") or full in ("JOCKEY", "I"): return "LINE"
+    if full.startswith("SINE"): return "SINE"
+    if full.startswith("MITE"): return "MITE"
+    if full.startswith("DNA") or full.startswith("TIR"):
+        for k, v in (("HAT", "DNA/hAT"), ("MUDR", "DNA/MuDR"), ("MUTATOR", "DNA/MuDR"), ("MULE", "DNA/MuDR"), ("CACTA", "DNA/CACTA"),
+                     ("ENSPM", "DNA/CACTA"), ("MARINER", "DNA/Mariner"), ("TCMAR", "DNA/Mariner"), ("TC1", "DNA/Mariner"),
+                     ("HARBINGER", "DNA/Harbinger"), ("PIF", "DNA/Harbinger"), ("PIGGYBAC", "DNA/PiggyBac"), ("/P", "DNA/P")):
+            if k in full: return v
+        return "DNA/other"
+    if full.startswith("UNCLASS") or full.startswith("UNKNOWN"): return "unclassified"
+    return "unlabelled"
+
+
+def read_family_map(path: str) -> dict[str, str]:
+    """``FlyBase_Family`` -> class of ``ath_Cvi0_te_families.tsv``: ``norm_class(Structural_Class, Subtype, FlyBase_Family)`` (as ``ath_fammap`` of
+    ``p2b_tables.py``)."""
+    with open(path, encoding="utf-8-sig", newline="") as fh:
+        rows = list(csv.DictReader(fh, delimiter="\t"))
+    if not rows or not {"FlyBase_Family", "Structural_Class", "Subtype"} <= set(rows[0]):
+        raise SystemExit(f"{path}: the family table needs the columns FlyBase_Family, Structural_Class and Subtype")
+    return {r["FlyBase_Family"]: norm_class(r["Structural_Class"], r["Subtype"], r["FlyBase_Family"]) for r in rows}
+
+
+def class_of_family(family: str, fam_map: dict[str, str]) -> str:
+    """The P2b rule: ``fm.get(family, norm_class("", "", family))``."""
+    return fam_map.get(family, norm_class("", "", family))
 
 
 def pick(row: dict, key: str) -> str | None:
@@ -98,15 +144,23 @@ def pick(row: dict, key: str) -> str | None:
     return None
 
 
-def read_sealed_truth(path: str, accession: str) -> list[dict]:
-    """Sites of a Sha or Kyo truth build. The column names are looked up in ``COLUMN_NAMES`` (the real TRUTH.tsv needs a dry check)."""
+def read_sealed_truth(path: str, accession: str, fam_map: dict[str, str] | None = None) -> list[dict]:
+    """Sites of a Sha or Kyo truth build, as the point start = end = the truth position (``end`` of the file is ignored: it is start + 1).
+    The class comes from the ``family`` column through ``fam_map`` (see ``class_of_family``). A file with no ``family`` column but a ``class``
+    column keeps that class. The column names are looked up in ``COLUMN_NAMES``."""
     out = []
     for k, r in enumerate(O._read_tsv_rows(path)):
-        chrom, start, end, sid, cls = (pick(r, c) for c in ("chrom", "start", "end", "site_id", "cls"))
+        chrom, start, sid = (pick(r, c) for c in ("chrom", "start", "site_id"))
         if chrom is None or start is None:
             raise SystemExit(f"{path}: no chromosome or start column (found {sorted(r)})")
-        out.append(dict(accession=accession, site_id=sid or f"{accession}_{k}", chrom=chrom, start=int(start),
-                        end=int(end if end not in (None, "") else start), cls=cls or ""))
+        fam = pick(r, "family")
+        if fam is not None:
+            if fam_map is None:
+                raise SystemExit(f"{path}: the class comes from the family column; give the family table (--family-table ath_Cvi0_te_families.tsv)")
+            cls = class_of_family(fam, fam_map)
+        else:
+            cls = pick(r, "cls") or ""
+        out.append(dict(accession=accession, site_id=sid or f"{accession}_{k}", chrom=chrom, start=int(start), end=int(start), cls=cls))
     return out
 
 
@@ -148,11 +202,12 @@ def cvi0_points(truth: list[dict], rows: list[dict], species: str = "A. thaliana
     return pts
 
 
-def far(sealed: dict[str, list[dict]], masks: dict[str, str | None], points: Points, names: set[str], contigs=SCORED) -> list[dict]:
-    """The Sha and Kyo sites on scored contigs and outside the mask that lie farther than 500 bp from every point, with the no-TSD flag."""
+def far(sealed: dict[str, list[dict]], scored: dict[str, str | None], points: Points, names: set[str], contigs=SCORED) -> list[dict]:
+    """The Sha and Kyo sites on scored contigs and inside the scored windows (``MASK.bed`` of the accession) that lie farther than 500 bp from every
+    point, with the no-TSD flag. An accession with no file has no window limit."""
     out = []
     for acc, sites in sealed.items():
-        sc = dict(contigs=set(contigs), include=None, mask=L.read_bed(masks[acc]) if masks.get(acc) else None)
+        sc = dict(contigs=set(contigs), include=L.read_bed(scored[acc]) if scored.get(acc) else None, mask=None)
         for s in sites:
             if not BF.in_scope(sc, s["chrom"], s["start"]):
                 continue
@@ -171,15 +226,16 @@ def run_far(a) -> dict:
     for r in rows:
         r["in_scope"] = int(r.get("in_scope") or 0)
     pts = cvi0_points(truth, rows)
+    fam_map = read_family_map(inp.path(a.family_table)) if a.family_table else None
     sealed = {}
     for kv in a.truth:
         acc, _, p = kv.partition("=")
-        sealed[acc] = read_sealed_truth(inp.path(p), acc)
-    masks = {}
+        sealed[acc] = read_sealed_truth(inp.path(p), acc, fam_map)
+    scored = {}
     for kv in a.mask:
         acc, _, p = kv.partition("=")
-        masks[acc] = inp.path(p)
-    far_rows = far(sealed, masks, Points([p[:3] for p in pts]), names, a.contigs)
+        scored[acc] = inp.path(p)
+    far_rows = far(sealed, scored, Points([p[:3] for p in pts]), names, a.contigs)
     n = sum(r["no_tsd"] for r in far_rows)
     n_cvi = sum(1 for r in truth if r["species"] == "A. thaliana" and r["sample"] == "Cvi-0" and r["in_scope"] and is_no_tsd(r["class"], names))
     q, n_rows = n_rows_for(n, n_cvi, a.gate_rows)
@@ -315,7 +371,8 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     f = sub.add_parser("far")
     f.add_argument("--truth", nargs="+", required=True, help="ACCESSION=TRUTH.tsv of the Sha and Kyo truth builds")
-    f.add_argument("--mask", nargs="+", default=[], help="ACCESSION=MASK.bed")
+    f.add_argument("--mask", nargs="+", default=[], help="ACCESSION=MASK.bed (despite its name, the SCORED windows of the accession)")
+    f.add_argument("--family-table", default=None, help="ath_Cvi0_te_families.tsv (class of a truth family by the P2b rule; needed when the truth has a family column)")
     f.add_argument("--contigs", nargs="+", default=SCORED)
     f.add_argument("--cvi-truth", required=True, help="truth_scoped.tsv.gz of objective.py layer (Cvi-0)")
     f.add_argument("--cvi-rows", nargs="+", required=True, help="the Cvi-0 *.rows.tsv.gz")

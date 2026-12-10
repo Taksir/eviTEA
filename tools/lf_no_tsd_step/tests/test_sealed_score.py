@@ -46,6 +46,10 @@ def common(d):
 
 
 # ------------------------------------------------------------------------------------------------ prepare
+TRUTH_HEAD = "truth_id\tsrc\tchr\tstart\tend\tfamily\tLA\tTWD\tTWS\tRES\tREP\tDISP\tprimary\tfamilies\tasm_segments\thow"
+FAM_TABLE = ("FlyBase_Family\tStructural_Class\tSubtype\n" "ATREP1\tHelitron\tunknown\n" "ATLINE1_1\tLINE\tL1\n")      # ATREP2, ATREP3: only the name rule
+
+
 def prepare_inputs(d, setting="off"):
     R.write_tsv(d / "fam.tsv", ["chrom", "bL", "bR", "status"],
                 [dict(chrom="Chr1", bL=1000, bR=995, status="ADDED"), dict(chrom="Chr1", bL=1020, bR=1015, status="NEAR_EVITEA"),
@@ -53,14 +57,17 @@ def prepare_inputs(d, setting="off"):
     run = {c: "" for c in BF.MANIFEST_COLUMNS}
     run.update(sample="Sha", run="R1", family_table="fam.tsv", species=SP, setting=setting)
     R.write_tsv(d / "runs.tsv", BF.MANIFEST_COLUMNS + ["setting"], [run])
-    (d / "TRUTH.tsv").write_text("chromosome\tstart\tend\tsite_id\tclass\n"
-                                 "Chr1\t1100\t1100\tS1\tHelitron\nChr1\t1150\t1150\tS2\tHelitron\nChr1\t700000\t700000\tS3\tLINE\nChr1\t5000\t5000\tS4\tHelitron\n")
-    (d / "MASK.bed").write_text("Chr1\t4000\t6000\n")
+    # the real TRUTH.tsv layout of ath_truth_wga.py: no class column, end = start + 1
+    (d / "TRUTH.tsv").write_text(TRUTH_HEAD + "\n" + "\n".join(
+        f"{i}\tsrc\t{c}\t{p}\t{p + 1}\t{fam}\t" + "\t".join(["x"] * 8) for i, c, p, fam in
+        (("S1", "Chr1", 1100, "ATREP1"), ("S2", "Chr1", 1150, "ATREP2"), ("S3", "Chr1", 700000, "ATLINE1_1"), ("S4", "Chr1", 5000, "ATREP3"))) + "\n")
+    (d / "fams.tsv").write_text(FAM_TABLE)
+    (d / "MASK.bed").write_text("Chr1\t0\t4000\nChr1\t6000\t800000\n")        # the SCORED windows: the site at 5000 lies outside them
     (d / "ref.fa").write_text(">Chr1\nACGT\n")
     (d / "asm.tsv").write_text("chrom\tstart\tend\tstatus\nChr1\t1000\t1050\tcalled\n")
     (d / "tmpl.tsv").write_text("sample\tsite_id\tchrom\tend\tstart\tclass\tcalled\n")
     return ["prepare", "--runs", str(d / "runs.tsv"), "--truth", f"Sha={d / 'TRUTH.tsv'}", "--mask", f"Sha={d / 'MASK.bed'}",
-            "--species", f"Sha={SP}", "--reference", f"Sha={d / 'ref.fa'}", "--out", str(d / "prep")]
+            "--species", f"Sha={SP}", "--reference", f"Sha={d / 'ref.fa'}", "--family-table", str(d / "fams.tsv"), "--out", str(d / "prep")]
 
 
 def test_prepare_writes_truth_in_template_order_with_one_to_one_called_flags(tmp_path):
@@ -72,8 +79,13 @@ def test_prepare_writes_truth_in_template_order_with_one_to_one_called_flags(tmp
     called = {r["site_id"]: r["called"] for r in rows}
     # two current calls (1000, 1020) lie near two sites (1100, 1150): each call takes one site; S3 has a call 200 kb away: not near; S4 is in the mask
     assert called["S1"] == "1" and called["S2"] == "1" and called["S3"] == "0" and called["S4"] == "0"
+    # the class follows the family (P2b rule: the family table, then the name rule), the point is start = end
+    assert {r["site_id"]: r["class"] for r in rows} == {"S1": "Helitron", "S2": "Helitron", "S3": "LINE", "S4": "Helitron"}
+    assert {r["site_id"]: (r["start"], r["end"]) for r in rows}["S1"] == ("1100", "1100")
     man = BF.read_manifest(str(tmp_path / "prep" / "manifest_sealed.tsv"))
     assert "A. thaliana" in man or man
+    run = next(iter(man.values()))["runs"][0]
+    assert run["scope_include"] == str((tmp_path / "MASK.bed").resolve()) and not run.get("scope_mask")      # MASK.bed is the scored region
     assert not (tmp_path / "prep" / "assembly_Sha.tsv").exists()
     assert (tmp_path / "prep" / "scope_contigs_Sha.txt").read_text().split() == ["Chr1", "Chr2", "Chr3", "Chr4", "Chr5"]
     assert "sha256" in (tmp_path / "prep" / "prepare.md").read_text()
@@ -118,6 +130,46 @@ def test_tool_readers(tmp_path):
     t3 = tmp_path / "t3.tsv"
     t3.write_text("chrom\tstart\tend\tkind\tn\nChr1\t10\t20\t1p1\t5\n")
     assert S.read_tool_calls(str(t3), "temp2_ge5", class_col="kind", support_col="n") == [("Chr1", 10, 20)]
+
+
+TEMP2_HEAD = ("#Chr\tStart\tEnd\tTransposon:Start:End:Strand\tFrequency\tStrand\tType\tSupportReads\tUnspportReads\t5primeSupportReads\t"
+              "3primeSupportReads\tTSD\tConfidenceForSomaticInsertion\t5splicSiteSupportReads\t3spiceSiteSupportReads")
+
+
+def temp2_row(chrom, start, end, typ, sup):
+    return "\t".join([chrom, str(start), str(end), "TE1:1:300:+", "0.9", "+", typ, str(sup), "0", "3", "2", "TTAA", "1", "0", "0"])
+
+
+def test_temp2_reader_takes_the_hash_header_and_applies_the_g3_rule(tmp_path):
+    t = tmp_path / "insertion.bed"
+    t.write_text(TEMP2_HEAD + "\n" + "\n".join([
+        temp2_row("Chr1", 100, 101, "singleton", 9), temp2_row("Chr1", 200, 201, "1p1", 2.5), temp2_row("Chr1", 300, 301, "2p", 5),
+        temp2_row("Chr1", 400, 401, "1p2", 7), temp2_row("Chr1", 500, 501, "1p1", 7), temp2_row("Chr2", 600, 601, "2p", 4.9)]) + "\n")
+    assert S.read_tool_calls(str(t), "temp2") == [("Chr1", 200, 201), ("Chr1", 300, 301), ("Chr1", 500, 501), ("Chr2", 600, 601)]
+    assert S.read_tool_calls(str(t), "temp2_ge5") == [("Chr1", 300, 301), ("Chr1", 500, 501)]       # 5 counts, 4.9 and 2.5 do not
+    # the same file with a space-separated header (as it is printed) and tab-separated rows
+    t2 = tmp_path / "space_head.bed"
+    t2.write_text(TEMP2_HEAD.replace("\t", " ") + "\n" + temp2_row("Chr1", 200, 201, "1p1", 2.5) + "\n")
+    assert S.read_tool_calls(str(t2), "temp2") == [("Chr1", 200, 201)]
+    # a header with no class column stops with a message that names it
+    t3 = tmp_path / "nohead.bed"
+    t3.write_text("#Chr\tStart\tEnd\nChr1\t1\t2\n")
+    with pytest.raises(SystemExit, match="class column"):
+        S.read_tool_calls(str(t3), "temp2")
+    # an empty file, and a file with only the header
+    (tmp_path / "e.bed").write_text("")
+    assert S.read_tool_calls(str(tmp_path / "e.bed"), "temp2") == []
+    (tmp_path / "h.bed").write_text(TEMP2_HEAD + "\n")
+    assert S.read_tool_calls(str(tmp_path / "h.bed"), "temp2") == []
+
+
+def test_teforest_bed_with_and_without_hash_lines(tmp_path):
+    b = tmp_path / "tf.bed"
+    b.write_text("Chr2\t100\t200\n#note\nChr2\t300\t400\n")
+    assert S.read_tool_calls(str(b), "teforest") == [("Chr2", 100, 200), ("Chr2", 300, 400)]
+    h = tmp_path / "tf2.bed"
+    h.write_text("#chrom\tstart\tend\tname\nChr2\t100\t200\tx\n")
+    assert S.read_tool_calls(str(h), "teforest") == [("Chr2", 100, 200)]
 
 
 def test_scope_filter_uses_the_midpoint(tmp_path):

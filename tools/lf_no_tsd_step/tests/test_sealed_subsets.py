@@ -49,13 +49,91 @@ def test_500_bp_is_not_far_and_501_is_far(tmp_path):
     assert r["no_tsd"] == 1 and r["accession"] == "Sha"
 
 
-def test_far_respects_contigs_and_mask(tmp_path):
-    (tmp_path / "m.bed").write_text("Chr1\t90000\t95000\n")
+def test_far_respects_contigs_and_the_scored_windows(tmp_path):
+    # MASK.bed lists the SCORED windows (scope_include): only sites inside them count; with no file, no window limit
+    (tmp_path / "m.bed").write_text("Chr1\t15000\t25000\nChr5\t0\t1000\n")
     pts = SS.Points([("Chr1", 10, 10)])
     sites = [dict(accession="Sha", site_id=s, chrom=c, start=p, end=p, cls="LINE") for s, c, p in
-             (("in", "Chr1", 20_000), ("masked", "Chr1", 91_000), ("chrM", "ChrM", 100), ("chr5", "Chr5", 100))]
+             (("in", "Chr1", 20_000), ("outside", "Chr1", 91_000), ("chrM", "ChrM", 100), ("chr5", "Chr5", 100))]
     got = SS.far({"Sha": sites}, {"Sha": str(tmp_path / "m.bed")}, pts, {"helitron"})
     assert {r["site_id"] for r in got} == {"in", "chr5"} and all(r["no_tsd"] == 0 for r in got)
+    assert {r["site_id"] for r in SS.far({"Sha": sites}, {}, pts, {"helitron"})} == {"in", "outside", "chr5"}
+
+
+TRUTH_HEAD = "truth_id\tsrc\tchr\tstart\tend\tfamily\tLA\tTWD\tTWS\tRES\tREP\tDISP\tprimary\tfamilies\tasm_segments\thow"
+FAM_TABLE = ("FlyBase_Family\tStructural_Class\tSubtype\n" "ATREP1\tHelitron\tunknown\n" "ATCOPIA2\tLTR\tCopia\n" "ATDIRS\tDIRS\tNA\n"
+             "ATMU1\tDNA\tMuDR\n" "ATLINE1_1\tLINE\tL1\n")
+
+
+def write_real_truth(path, rows):
+    path.write_text(TRUTH_HEAD + "\n" + "".join(f"{i}\tsrc\t{c}\t{p}\t{p + 1}\t{f}\t" + "\t".join(["x"] * 8) + "\n" for i, c, p, f in rows))
+
+
+def test_class_comes_from_the_family_by_the_p2b_rule(tmp_path):
+    (tmp_path / "fams.tsv").write_text(FAM_TABLE)
+    fm = SS.read_family_map(str(tmp_path / "fams.tsv"))
+    assert fm == {"ATREP1": "Helitron", "ATCOPIA2": "LTR/Copia", "ATDIRS": "other no-TSD (DIRS/Crypton)", "ATMU1": "DNA/MuDR", "ATLINE1_1": "LINE"}
+    write_real_truth(tmp_path / "TRUTH.tsv", [("t1", "Chr1", 100, "ATREP1"), ("t2", "Chr1", 200, "ATREP9"), ("t3", "Chr1", 300, "ATLINE1_1"),
+                                              ("t4", "Chr2", 400, "ATDIRS"), ("t5", "Chr2", 500, "NOSUCH"), ("t6", "Chr2", 600, "ATMU1")])
+    got = SS.read_sealed_truth(str(tmp_path / "TRUTH.tsv"), "Sha", fm)
+    # a family that the table lacks follows the name rule: ATREP* is a Helitron, anything else is "unlabelled"
+    assert [g["cls"] for g in got] == ["Helitron", "Helitron", "LINE", "other no-TSD (DIRS/Crypton)", "unlabelled", "DNA/MuDR"]
+    assert [g["site_id"] for g in got][:2] == ["t1", "t2"]
+    names = SS.no_tsd_names(NOTE)
+    assert [SS.is_no_tsd(g["cls"], names) for g in got] == [True, True, False, True, False, False]
+    with pytest.raises(SystemExit, match="family table"):
+        SS.read_sealed_truth(str(tmp_path / "TRUTH.tsv"), "Sha")
+    (tmp_path / "bad.tsv").write_text("a\tb\nx\ty\n")
+    with pytest.raises(SystemExit, match="Structural_Class"):
+        SS.read_family_map(str(tmp_path / "bad.tsv"))
+
+
+def test_norm_class_equals_p2b_on_sample_names():
+    cases = [(("Helitron", "", ""), "Helitron"), (("", "", "ATREP10"), "Helitron"), (("RC", "Helitron", "x"), "Helitron"),
+             (("LTR", "Gypsy", "x"), "LTR/Ty3"), (("LTR", "Copia_lowconf", "x"), "LTR/Copia"), (("LTR", "", "x"), "LTR/other"),
+             (("DIRS", "", ""), "other no-TSD (DIRS/Crypton)"), (("", "", "Crypton1"), "unlabelled"), (("LINE", "L1", ""), "LINE"),
+             (("DNA", "Mutator", ""), "DNA/MuDR"), (("DNA", "PIF", ""), "DNA/Harbinger"), (("DNA", "", ""), "DNA/other"),
+             (("DNA", "unknown", ""), "DNA/other"), (("Unknown", "", ""), "unclassified"), (("SINE", "", ""), "SINE"), (("MITE", "", ""), "MITE"),
+             (("", "", ""), "unlabelled")]
+    for args, want in cases:
+        assert SS.norm_class(*args) == want, args
+
+
+def test_sealed_truth_is_the_point_start_and_end_1_past_start_is_ignored(tmp_path):
+    import objective as O
+    write_real_truth(tmp_path / "TRUTH.tsv", [("t1", "Chr1", 1000, "ATREP1")])
+    (tmp_path / "fams.tsv").write_text(FAM_TABLE)
+    site, = SS.read_sealed_truth(str(tmp_path / "TRUTH.tsv"), "Sha", SS.read_family_map(str(tmp_path / "fams.tsv")))
+    assert (site["start"], site["end"]) == (1000, 1000)
+    sites = [("Chr1", site["start"], site["end"])]
+    assert O.match_one_to_one([("Chr1", 1500)], sites)[0] == [(0, 0)]               # gap 500
+    assert O.match_one_to_one([("Chr1", 1501)], sites)[0] == []                     # gap 501
+    assert O.match_one_to_one([("Chr1", 500)], sites)[0] == [(0, 0)] and O.match_one_to_one([("Chr1", 499)], sites)[0] == []
+    # the Far distance uses the same point
+    pts = lambda x: SS.Points([("Chr1", x, x)])                                      # noqa: E731
+    s1 = {"Sha": [dict(site, cls="Helitron")]}
+    assert SS.far(s1, {}, pts(1500), {"helitron"}) == [] and len(SS.far(s1, {}, pts(1501), {"helitron"})) == 1
+
+
+def test_far_command_with_the_real_truth_layout_and_scored_windows(tmp_path):
+    (tmp_path / "note.md").write_text(NOTE)
+    (tmp_path / "fams.tsv").write_text(FAM_TABLE)
+    write_real_truth(tmp_path / "TRUTH.tsv", [("a", "Chr1", 100_000, "ATREP1"), ("b", "Chr1", 100_400, "ATREP1"), ("c", "Chr2", 5_000, "ATLINE1_1"),
+                                              ("d", "Chr1", 900_000, "ATREP1")])
+    (tmp_path / "MASK.bed").write_text("Chr1\t0\t200000\nChr2\t0\t10000\n")      # site d is outside the scored windows
+    R.write_tsv(tmp_path / "ct.tsv", ["sample", "species", "chrom", "start", "end", "site_id", "class", "called", "in_scope"],
+                [dict(sample="Cvi-0", species="A. thaliana", chrom="Chr1", start=100_000, end=100_000, site_id="c1", **{"class": "Helitron"}, called=0,
+                      in_scope=1)])
+    R.write_tsv(tmp_path / "rows.tsv", ["row_id", "species", "sample", "bL", "gate", "set", "chrom", "check", "in_scope"],
+                [dict(row_id="r", species="A. thaliana", sample="Cvi-0", bL=3, gate=1, set="a", chrom="Chr1", check=1, in_scope=1)])
+    a = SimpleNamespace(tsd_note=str(tmp_path / "note.md"), cvi_truth=str(tmp_path / "ct.tsv"), cvi_rows=[str(tmp_path / "rows.tsv")],
+                        truth=[f"Sha={tmp_path / 'TRUTH.tsv'}"], mask=[f"Sha={tmp_path / 'MASK.bed'}"], family_table=str(tmp_path / "fams.tsv"),
+                        contigs=SS.SCORED, gate_rows=316, out=str(tmp_path / "o"))
+    c = SS.run_far(a)
+    # a is within 500 of the Cvi-0 truth point and b is 400 away from the point of a, so both fall: a (0), b (400 from 100,000); c is far but LINE
+    assert c["far_sites"] == {"Sha": 1} and c["N"] == 0
+    far_tsv = (tmp_path / "o" / "far_sites.tsv").read_text().splitlines()
+    assert far_tsv[1].split("\t")[1:3] == ["c", "Chr2"] and far_tsv[1].split("\t")[-2:] == ["LINE", "0"]
 
 
 def test_cvi0_points(tmp_path):
@@ -85,7 +163,7 @@ def test_far_command_never_opens_a_run_folder(tmp_path, monkeypatch):
                 [dict(row_id="r", species="A. thaliana", sample="Cvi-0", bL=3, gate=1, set="a", chrom="Chr1", check=1, in_scope=1)])
     monkeypatch.setattr(builtins, "open", spy)
     a = SimpleNamespace(tsd_note=str(tmp_path / "note.md"), cvi_truth=str(tmp_path / "ct.tsv"), cvi_rows=[str(tmp_path / "rows.tsv")],
-                        truth=[f"Sha={tmp_path / 'truth_sha.tsv'}"], mask=[], contigs=SS.SCORED, gate_rows=316, out=str(tmp_path / "o"))
+                        truth=[f"Sha={tmp_path / 'truth_sha.tsv'}"], mask=[], family_table=None, contigs=SS.SCORED, gate_rows=316, out=str(tmp_path / "o"))
     c = SS.run_far(a)
     monkeypatch.undo()
     assert c["N"] == 1 and c["N_cvi"] == 1 and c["n_rows"] == 316 and not any("run_off" in n for n in names)
