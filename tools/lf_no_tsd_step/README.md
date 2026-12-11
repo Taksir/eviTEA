@@ -30,6 +30,8 @@ Scripts written to the analysis freeze v4 PRE-FREEZE file (sections 4 to 10 and 
 | `h3_test.py` | Table T9: the H3 test (A. thaliana rows, `ath` preset seed 20261210). |
 | `shortcut_check.py` | Table T10: Spearman correlations, the refit without the flagged features, the label shuffle (seed 20261215). |
 | `phase5_tables.py` | Tables T1 to T7, T14 and the reference lines. |
+| `save_fold_models.py` | Phase 6: refits the LightGBM gate of every leave-one-species-out fold (seed 20261211, `objective.run_outer`), saves `model_lgbm_loso_<tag>.bin` and `threshold_lgbm_loso_<tag>.json`, writes `thresholds_hand_loso_<tag>.json` from `folds_hand.json`, and checks thresholds and every decision against the Phase 5 files. Writes `loso_hashes.json` (the `--gate-hashes` form) and `loso_check.json`. |
+| `gate_check.py` | Phase 6 go/stop check: `library_free_gate_decisions.tsv` of a layer run against the Phase 5 decisions of the same arm and fold (hand, lgbm: admit flags and scores as text) or the gate = 1 rows of the row table (junction). |
 | `SCRIPT_HASHES.sha256` | sha256 of each script, for section 15. |
 
 `build_features.py` imports `calling.py` and `_p4_lib.py` from `src/evitea/library_free/` of the same repository (read only, never edited). It reuses
@@ -115,3 +117,12 @@ Order of use (arguments are in each script's module text; every script writes TS
 8. T15 holds the held-out species only (B. rapa, B. mori).
 
 Open until a dry check on Sycamore with the real files: the Sha and Kyo `TRUTH.tsv` column names, the tool file formats, the sealed run folder layout, the assembly list status column, and the blastn path (the integration test is skipped here).
+
+## The step in the layer (Phase 6)
+
+`src/evitea/library_free/gate.py` runs the gate inside `evitea library-free` (flag `--gate current|junction|hand|lgbm`, default `current`,
+which changes nothing). It loads `build_features.py`, `lf_common.py` and `hand_rule.py` from this folder (or `--gate-tools`) and refuses
+them unless their sha256 equals the Phase 5 files. The features of a gate row are computed from the places tables and segment files the
+run writes, so `--gate-run`, `--gate-sample` and `--gate-species` must be the names of the Phase 5 manifest (the run name is part of the
+pair sampling seeds). A training species uses the loso files of `save_fold_models.py`; Sha, Kyo and the held-out species use the final
+files. Check each run with `gate_check.py`.
