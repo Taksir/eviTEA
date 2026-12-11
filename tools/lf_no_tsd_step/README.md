@@ -14,8 +14,10 @@ Scripts written to the analysis freeze v4 PRE-FREEZE file (sections 4 to 10 and 
 | `score_arms.py` | Arms, reference lines, one-to-one scoring, paired block bootstrap, tiers (sections 5, 10 and 11). Writes `arm_scores.tsv`, `pair_diffs.tsv`, `units.json`. |
 | `mde_sim.py` | Smallest detectable F1 difference (section 11, table T13), labels only. |
 | `environment_lock.txt` | Pinned and still-to-record versions (section 15). |
-| `tests/` | 184 unit tests (1 skipped: the blastn test, no binary here) on small made-up inputs (`PYTHONPATH=<repo>/src python3 -m pytest tools/lf_no_tsd_step/tests`). |
+| `tests/` | 215 unit tests (3 skipped: two torch tests and the blastn test, no binaries here) on small made-up inputs (`PYTHONPATH=<repo>/src python3 -m pytest tools/lf_no_tsd_step/tests`). |
 | `fly_scope_rows.py` | Text-only helper. Writes the fly manifest rows with per-strain scope (GIM-024 and MUN-009 on 2L and 2R, SLA-001 and JUT-011 on all five arms). Computes nothing else. |
+| `insurveyor_job.sbatch` | One INSurVeyor job per accession, the G3 fly pipeline (Addendum 2): bwa mem, sort, picard FixMateInformation, tag check, `insurveyor.py` with defaults, hashes and row counts only. Never run in tests except with stub tools. |
+| `insurveyor_reader_check.py` | Helper (not a freeze script) for the dry check: `fly` compares the reader with the G3 fly `calls.tsv`; `count` prints the counts of one VCF (Cvi-0). Counts only. |
 | `diag_c22.py` | Diagnostic for the C22 control: members, pairs and c under five readings for named clusters. Computes only those clusters. |
 | `feature_job.sbatch` | Template for the feature job. Not submitted. |
 | `lf_report.py` | Helper of the Phase 5 and sealed-look scripts: half-up rounding (`Decimal`, never Python `round`), sha256 of every input file, TSV and `.md` writers, TSV reader. |
@@ -23,7 +25,7 @@ Scripts written to the analysis freeze v4 PRE-FREEZE file (sections 4 to 10 and 
 | `choose_arm.py` | Phase 5 step 5, table T11: M of each learned gate (mean of split A and B candidate-row F1, 4 decimals, halves up), the CNN only when the gap is at least .0100. Writes `choice.json`. |
 | `apply_frozen.py` | `freeze` (Phase 5 step 6) and `apply` (sealed look step 4.3): hashes of the final fits, then the frozen gates on the sealed rows. |
 | `sealed_subsets.py` | Look steps 2 and 3: the Far sites (more than 500 bp from every Cvi-0 point), the New ends clusters (seed 20261218, cap 200), the no-TSD flag. |
-| `sealed_score.py` | `prepare` (step 4.1, one species per call, one truth and one assembly file per species), `classes` (class counts, no run file) and `score` (step 4.4): the look per accession and pooled, tool lines, Far and New ends reports, per-class table, T15. |
+| `sealed_score.py` | `prepare` (step 4.1, one species per call, one truth and one assembly file per species), `classes` (class counts, no run file) and `score` (step 4.4): the look per accession and pooled, tool lines (TEMP2, TEMP2 support >= 5, TEforest, INSurVeyor), Far and New ends reports, per-class table (also per tool line), T15. |
 | `organelle_check.py` | Table T8: lseg and rseg of admitted rows against the organelle genomes (megablast, pident 90 or more over 50% of the query). |
 | `h3_test.py` | Table T9: the H3 test (A. thaliana rows, `ath` preset seed 20261210). |
 | `shortcut_check.py` | Table T10: Spearman correlations, the refit without the flagged features, the label shuffle (seed 20261215). |
@@ -108,7 +110,7 @@ Order of use (arguments are in each script's module text; every script writes TS
 3. The R10 join key tries the row's `run` as contig run, then an empty value.
 4. T2 to T4 use the units that `arm_scores.tsv` holds (split A and B pooled per species, leave-one-species-out folds). T6 "added calls not at ground truth" = added calls minus the matched gain. T6 and T7 use the preset pads of `score_arms.py`; other species names need `--preset species=name`.
 5. The Far cut is applied to sites and to every call set before matching; the block keys of the cut unit must equal those of the uncut unit, or the script stops. New ends: candidate-row P/R/F1 on gate rows of "not matched" clusters, no CI; the current layer has no value.
-6. Tool lines are scored with the same blocks and draw matrix as the arms. Tool call files are read by a flexible reader (header with chrom, start, end, or a BED), not by `score_ath.py`. TEMP2 default keeps classes 1p1 and 2p; the support line adds support of 5 or more.
+6. Tool lines are scored with the same blocks and draw matrix as the arms. Tool call files are read by a flexible reader (header with chrom, start, end, or a BED), not by `score_ath.py`. TEMP2 default keeps classes 1p1 and 2p; the support line adds support of 5 or more. INSurVeyor (`--tool insurveyor:ACC=out.pass.vcf.gz`) is read as a VCF by the G3 fly rule: FILTER PASS on every record, SVTYPE INS (none counts as INS), |SVLEN| >= 50 or the flag INCOMPLETE_ASSEMBLY (no SVLEN: len(ALT) - 1), call = [POS - 1, POS). Each tool line also gets rows in the per-class table and a precision line in the `.md`.
 7. `prepare` reads one manifest-format table with a `setting` column. `MASK.bed` is read as the SCORED windows (manifest column `scope_include`, `scope_mask` empty), as for Cvi-0. The class of a Sha or Kyo site comes from the `family` column by the P2b rule (`--family-table ath_Cvi0_te_families.tsv`); the site is the point start = end. TEMP2 files: header line starting with `#`, columns `Type` (1p1, 2p) and `SupportReads` (>= 5). `called` = one-to-one matching at 500 bp of the current calls in scope.
 8. T15 holds the held-out species only (B. rapa, B. mori).
 

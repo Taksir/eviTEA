@@ -25,14 +25,18 @@ it reads no run file and no call.
 accessions pooled. A. thaliana runs the presets ``ath`` and ``ath_chrom``, B. rapa ``brapa``, B. mori ``bmori``. A. thaliana also gets
 * the tool lines (``--tool temp2:<acc>=file``, ``temp2_ge5:<acc>=file``, ``teforest:<acc>=file``). Each is a ``Unit`` whose base calls are
   the tool's calls (an interval [start, end], as ``score_ath.py`` reads a call), scored on the same blocks and the same W as the arms.
-  INSurVeyor has no reader here: it is a line only when Taksir accepts it before the look.
+  ``insurveyor:<acc>=out.pass.vcf.gz`` (Addendum 2: the G3 fly rule, see ``read_insurveyor``). Taksir accepted INSurVeyor for the look on
+  10 December 2026, 7:50 PM EST.
 * the Far report: sites cut to ``far_sites.tsv`` and every call set (base calls, added calls, tool calls) cut to the calls more than 500 bp
   from every point of ``cvi0_points.tsv``, before matching. The block universe and W stay those of the uncut unit (the script stops when the
   block keys differ).
 * the New ends report: candidate-row precision, recall and F1 (as ``choose_arm.py``, on the gate rows with level y1 or y0 and the admit
   decision before the later steps) of the gate rows in clusters that ``newends_clusters.tsv`` marks "not matched". No CI. Junction check only
   admits every gate row, the current layer gets no value. The count of gate rows and clusters "not judged" is given.
-Held-out species (everything but A. thaliana) get the "All" report, the per-class table and T15 only.
+Held-out species (everything but A. thaliana) get the "All" report, the per-class table and T15 only. Every tool line of A. thaliana (TEMP2 default,
+TEMP2 support>=5, TEforest, INSurVeyor) also gets rows in the per-class table: the sites and matched sites of each class (the tool's matched sites
+next to the current layer's), the 20-site floor, and one row "(not at ground truth)" with the tool's calls that match no site. The ``.md`` lists
+each tool's precision next to its Helitron recall.
 Differences (each with precision change, recall change, 95% CI and tier): every arm and tool line minus current, hand and chosen gate minus
 junction check only, and chosen gate minus hand.
 
@@ -49,7 +53,7 @@ import datetime
 import json
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -67,7 +71,8 @@ import sealed_subsets as SS  # noqa: E402
 DEFAULT_CONTIGS = ["Chr1", "Chr2", "Chr3", "Chr4", "Chr5"]
 HELD_OUT_SPECIES = {"B. rapa", "B. mori"}
 MAIN_SPECIES = "A. thaliana"
-TOOLS = {"temp2": "TEMP2 default", "temp2_ge5": "TEMP2 support>=5", "teforest": "TEforest"}
+TOOLS = {"temp2": "TEMP2 default", "temp2_ge5": "TEMP2 support>=5", "teforest": "TEforest", "insurveyor": "INSurVeyor"}
+INSURVEYOR_MIN_SIZE = 50
 TEMP2_DEFAULT_CLASSES = {"1p1", "2p"}
 TEMP2_CLASS_COLUMNS = ("Type", "classification", "class", "type", "category", "insertion_type")
 SUPPORT_COLUMNS = ("SupportReads", "support", "total_support", "reads", "n_support", "supporting_reads")
@@ -362,14 +367,81 @@ def _column(head: list[str], names: tuple, given: str | None, what: str, path: s
     raise SystemExit(f"{path}: no {what} column (looked for {list(names)}; columns: {head}). Name it with --temp2-class-col or --support-col.")
 
 
-def read_tool_calls(path: str, kind: str, class_col: str | None = None, support_col: str | None = None) -> list[tuple[str, int, int]]:
+def _info(text: str) -> dict[str, str]:
+    """VCF INFO column -> key -> value; a bare flag gets the value "" (the key is in the dict)."""
+    out: dict[str, str] = {}
+    if text in ("", "."):
+        return out
+    for item in text.split(";"):
+        if item:
+            k, _, v = item.partition("=")
+            out[k] = v
+    return out
+
+
+def read_insurveyor(path: str) -> tuple[list[tuple[str, int, int]], dict]:
+    """Calls of an INSurVeyor VCF (plain or bgzip), by the G3 fly rule (Addendum 2 section 4): the file is ``out.pass.vcf.gz``.
+    1. FILTER must be PASS on every record; any other value stops the script (the message names the file and the value, never a position).
+    2. SVTYPE other than INS: dropped and counted. No SVTYPE: INS.
+    3. svlen = |SVLEN|; with no SVLEN, len(ALT) - 1. A record stays when svlen >= 50 or INFO has the flag INCOMPLETE_ASSEMBLY (in real files
+       these records have ALT ``<INS>`` and no SVLEN, so only the flag keeps them: the G3 behaviour).
+    4. The call is the point [POS - 1, POS), as (chrom, POS - 1, POS). END and GT are not read.
+    Returns (calls, stats). ``stats``: records, pass, non_ins_dropped, size_dropped, kept. The reader prints nothing: at the look it reads sealed files."""
+    stats = dict(records=0, passed=0, non_ins_dropped=0, size_dropped=0, kept=0)
+    calls: list[tuple[str, int, int]] = []
+    seen_header = False
+    with L.open_text(path) as fh:
+        for line in fh:
+            if line.startswith("##") or not line.strip():
+                continue
+            if line.startswith("#"):
+                seen_header = line.startswith("#CHROM")
+                continue
+            if not seen_header:
+                raise SystemExit(f"{path}: a record comes before the #CHROM header line")
+            f = line.rstrip("\r\n").split("\t")
+            if len(f) < 8:
+                raise SystemExit(f"{path}: a record has {len(f)} columns; a VCF record has 8 or more")
+            stats["records"] += 1
+            if f[6] != "PASS":
+                raise SystemExit(f"{path}: FILTER is {f[6]!r}, not PASS; the INSurVeyor call file must be out.pass.vcf.gz")
+            stats["passed"] += 1
+            info = _info(f[7])
+            if info.get("SVTYPE", "INS") != "INS":
+                stats["non_ins_dropped"] += 1
+                continue
+            if info.get("SVLEN", "") != "":
+                try:
+                    svlen = abs(int(info["SVLEN"]))
+                except ValueError:
+                    raise SystemExit(f"{path}: a record has an SVLEN that is not an integer") from None
+            else:
+                svlen = len(f[4]) - 1
+            if svlen < INSURVEYOR_MIN_SIZE and "INCOMPLETE_ASSEMBLY" not in info:
+                stats["size_dropped"] += 1
+                continue
+            try:
+                pos = int(f[1])
+            except ValueError:
+                raise SystemExit(f"{path}: a record has a POS that is not an integer") from None
+            calls.append((f[0], pos - 1, pos))
+            stats["kept"] += 1
+    return calls, stats
+
+
+def read_tool_calls(path: str, kind: str, class_col: str | None = None, support_col: str | None = None, stats: dict | None = None) -> list[tuple[str, int, int]]:
     """Calls (chrom, start, end) of a tool file. The header is the first line when it starts with "#" (TEMP2 ``insertion.bed``:
     ``#Chr Start End Transposon:Start:End:Strand Frequency Strand Type SupportReads ...``; the "#" is stripped) or when it does not hold two
     integers in columns 2 and 3; a file with neither is a BED without a header. Column names are matched ignoring case. TEMP2 default keeps
     the types 1p1 and 2p with no support cutoff (the G3 rule), ``temp2_ge5`` keeps the same rows with SupportReads >= 5 (it can be a fraction),
-    TEforest is read as shipped. Column names that the file does not give need ``class_col`` or ``support_col``."""
+    TEforest is read as shipped, INSurVeyor is a VCF (``read_insurveyor``; ``stats`` gets its counts). Column names that the file does not give need ``class_col`` or ``support_col``."""
     if kind not in TOOLS:
         raise SystemExit(f"unknown tool kind {kind}")
+    if kind == "insurveyor":
+        calls, st = read_insurveyor(path)
+        if stats is not None:
+            stats.update(st)
+        return calls
     lines = []
     with L.open_text(path) as fh:
         for line in fh:
@@ -427,6 +499,42 @@ def scope_filter(calls: list[tuple], sc: dict) -> list[tuple]:
 
 def tool_layer(species: str, sample: str, calls: list[tuple]) -> list[dict]:
     return [dict(species=species, sample=sample, status="ADDED", in_scope=1, chrom=c, bL=s, bR=e) for c, s, e in calls]
+
+
+def tool_class_rows(unit: SA.Unit, cur: dict, tool: str, cnt: dict, tclass: dict, no_tsd: set[str]) -> list[dict]:
+    """Per-class rows of one tool line, in the form of ``phase5_tables.class_rows`` for an arm (Addendum 2 section 7). ``cur`` and ``cnt`` are the
+    ``Unit.count`` results of the current layer and of the tool. A tool call has no class, so the last row "(not at ground truth)" holds the tool's
+    calls that match no site (calls - tp)."""
+    sites = [(s, c, a) for s in unit.samples for c, a, _ in unit.sites[s]]
+    totals = Counter(tclass.get((unit.species, *x), "") for x in sites)
+    mc = Counter(tclass.get((unit.species, *p), "") for p in cur["tp_pts"])
+    ma = Counter(tclass.get((unit.species, *p), "") for p in cnt["tp_pts"])
+    ht = PT.helitron_total(totals)
+    out = []
+    for c in sorted(totals) + (["Helitron (total)"] if ht else []):
+        tot = c == "Helitron (total)"
+        n = sum(totals[x] for x in ht) if tot else totals[c]
+        a_cur = sum(mc[x] for x in ht) if tot else mc[c]
+        a_arm = sum(ma[x] for x in ht) if tot else ma[c]
+        ok = n >= PT.FLOOR
+        out.append(dict(unit=unit.name, species=unit.species, arm=tool, **{"class": c}, sites=n, matched_current=a_cur, matched_arm=a_arm,
+                        recall_current=a_cur / n if ok else "", recall_arm=a_arm / n if ok else "", added_not_at_truth="",
+                        floor="rate" if ok else "counts only", l5="", no_tsd=int(SS.is_no_tsd("Helitron" if tot else c, no_tsd))))
+    out.append(dict(unit=unit.name, species=unit.species, arm=tool, **{"class": "(not at ground truth)"}, sites="", matched_current="", matched_arm="",
+                    recall_current="", recall_arm="", added_not_at_truth=cnt["calls"] - cnt["tp"], floor="", l5="", no_tsd=""))
+    return out
+
+
+def tool_md_line(unit: SA.Unit, tool: str, rows: list[dict], cnt: dict) -> str:
+    """One ``.md`` line: the tool's Helitron recall with its precision (calls and tp from the same count)."""
+    h = [r for r in rows if r["class"] == "Helitron (total)"]
+    p = cnt["tp"] / cnt["calls"] if cnt["calls"] else float("nan")
+    prec = f"calls {cnt['calls']}, tp {cnt['tp']}, precision {p:.4f}"
+    if not h:
+        return f"- {unit.name}: {tool}: no Helitron sites in this unit; {prec}"
+    h = h[0]
+    rec = f"{h['recall_arm']:.4f}" if h["floor"] == "rate" else "counts only (under 20 sites)"
+    return f"- {unit.name}: {tool}: Helitron recall {h['matched_arm']}/{h['sites']} = {rec}; {prec}"
 
 
 # ------------------------------------------------------------------------------------------------ cuts
@@ -593,6 +701,8 @@ def score(a) -> dict:
     warnings: list[str] = []
     lines_out, diffs_out, class_out, new_out, t15 = [], [], [], [], []
     far_summary = []
+    tool_md: list[str] = []
+    reader_notes: dict[tuple, dict] = {}
     for species in sorted({r["species"] for r in rows}):
         main_p = over.get(species) or SA.preset_for(species)
         presets = [main_p] + SA.EXTRA_PRESETS.get(main_p, [])
@@ -610,8 +720,12 @@ def score(a) -> dict:
                     for s in unit.samples:
                         if s not in per_acc:
                             raise SystemExit(f"score: no {kind} file for {s}")
-                        raw = read_tool_calls(per_acc[s], kind, a.temp2_class_col, a.support_col)
-                        lay += tool_layer(species, s, scope_filter(raw, scopes.get(s, dict(contigs=None, include=None, mask=None))))
+                        st: dict = {}
+                        raw = read_tool_calls(per_acc[s], kind, a.temp2_class_col, a.support_col, stats=st)
+                        kept = scope_filter(raw, scopes.get(s, dict(contigs=None, include=None, mask=None)))
+                        if kind == "insurveyor":
+                            reader_notes[(kind, s)] = dict(st, in_scope=len(kept))
+                        lay += tool_layer(species, s, kept)
                     tu = SA.Unit(TOOLS[kind], species, lay, truth, set(unit.samples), [], kind="pooled", call_interval=1,
                                  **{k: v for k, v in PT.pads_of(over)(species).items() if k != "call_interval"})
                     tool_units[TOOLS[kind]] = tu
@@ -624,6 +738,10 @@ def score(a) -> dict:
             lines_out += sc
             diffs_out += pr
             class_out += PT.class_rows(unit, arms, tclass, {}, no_tsd)
+            for name in tool_units:
+                trs = tool_class_rows(unit, counts["current"], name, counts[name], tclass, no_tsd)
+                class_out += trs
+                tool_md.append(tool_md_line(unit, name, trs, counts[name]))
             if not is_main:
                 t15 += t15_rows(unit, sc, pr, sizes, tclass)
                 continue
@@ -659,6 +777,12 @@ def score(a) -> dict:
             for d in fp:
                 if d["preset"] == "ath" and d["name"] in (f"{chosen} minus junction", f"{chosen} minus hand", f"{chosen} minus current"):
                     md.append(f"- {unit_name}: {d['name']} {d['diff']:+.4f} [{d['lo']:+.4f}, {d['hi']:+.4f}] {d['tier']}")
+    if tool_md:
+        md += ["", "Tool lines, All report: Helitron recall with the tool's precision (a tool call has no class):"] + tool_md
+    if reader_notes:
+        md += ["", "INSurVeyor reader counts per accession (records of out.pass.vcf.gz, all FILTER PASS):"]
+        md += [f"- {s}: {n['records']} records, {n['non_ins_dropped']} non-INS dropped, {n['size_dropped']} dropped by size, {n['kept']} kept, "
+               f"{n['in_scope']} kept in scope" for (_, s), n in sorted(reader_notes.items())]
     md += ["", f"Warnings: {len(warnings)}"] + [f"- {w}" for w in warnings]
     R.write_md(out / f"{stem}.md", "Sealed look P7", md, inp)
     print("\n".join(md))
@@ -701,7 +825,7 @@ def main(argv=None) -> int:
     s.add_argument("--far", default=None, help="far_sites.tsv")
     s.add_argument("--points", default=None, help="cvi0_points.tsv")
     s.add_argument("--newends", default=None, help="newends_clusters.tsv")
-    s.add_argument("--tool", nargs="*", default=[], help="temp2:ACC=file temp2_ge5:ACC=file teforest:ACC=file")
+    s.add_argument("--tool", nargs="*", default=[], help="temp2:ACC=file temp2_ge5:ACC=file teforest:ACC=file insurveyor:ACC=out.pass.vcf.gz")
     s.add_argument("--temp2-class-col", default=None)
     s.add_argument("--support-col", default=None)
     s.add_argument("--manifest", default=None, help="manifest_sealed.tsv (scope of the tool calls)")
