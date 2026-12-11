@@ -435,6 +435,22 @@ def build_parser() -> argparse.ArgumentParser:
                     "training runs)")
     lf.add_argument("--rule-c-tsd-min", type=int, default=5, metavar="N",
                     help="trusted members a family needs for the TSD skip to judge it (default 5)")
+    lf.add_argument("--gate", choices=("current", "junction", "hand", "lgbm"), default="current",
+                    help="no-TSD gate (library_free/gate.py): which family calls that the family-identity filter drops and that pass "
+                    "the one-site check are admitted. current: none, the layer as before (default); junction: all of them; hand: "
+                    "the hand rule with --gate-thresholds; lgbm: the LightGBM gate with --gate-model and --gate-threshold. Needs "
+                    "--rule-c on, --rule-c-tsd-skip on and a one-site check scope. Writes library_free_gate_decisions.tsv")
+    lf.add_argument("--gate-thresholds", help="hand gate: thresholds JSON (thresholds_hand_final.json or a fold file)")
+    lf.add_argument("--gate-model", help="lgbm gate: LightGBM model file (model_lgbm_final.bin or a fold model)")
+    lf.add_argument("--gate-threshold", help="lgbm gate: threshold JSON ({\"threshold\": t})")
+    lf.add_argument("--gate-run", help="gate: run name of the Phase 5 manifest (part of the pair sampling seeds)")
+    lf.add_argument("--gate-sample", help="gate: sample name of the Phase 5 manifest")
+    lf.add_argument("--gate-species", help="gate: species name of the Phase 5 manifest")
+    lf.add_argument("--gate-scope-include", help="gate: BED of the scored windows (a gate row must lie inside)")
+    lf.add_argument("--gate-scope-mask", help="gate: BED of masked windows (a gate row must lie outside)")
+    lf.add_argument("--gate-scope-contigs", help="gate: file of scored contigs, one per line")
+    lf.add_argument("--gate-hashes", help="gate: JSON of file name -> sha256 (or {\"files\": {...}}) the gate files must match")
+    lf.add_argument("--gate-tools", help="gate: folder of the Phase 5 feature scripts (default tools/lf_no_tsd_step of this repository)")
     lf.add_argument("--mito-contig",
                     help="the reference's mitochondrial contig; the segment filter drops inserted segments that match it (default: "
                     "first of chrM, MT, M, chrMT found; none: this test is off)")
@@ -1198,6 +1214,7 @@ def _library_free(args: argparse.Namespace) -> None:
         options = _lf_options(args)
         single_copy = _single_copy.parse(args.single_copy_contigs)
         tsd_skip = _tsd_skip(on=args.rule_c_tsd_skip == "on", share=args.rule_c_tsd_share, minimum=args.rule_c_tsd_min)
+        gate = _gate_from_args(args)
     except ValueError as exc:
         raise InputContractError(str(exc)) from exc
 
@@ -1233,7 +1250,29 @@ def _library_free(args: argparse.Namespace) -> None:
         workers=args.workers,
         counter=args.counter,
         reference_cache=_resolved_cli_path(args.reference_cache),
+        gate=gate,
     )
+
+
+def _gate_from_args(args: argparse.Namespace):
+    """``gate.Gate`` of the --gate flags (None for --gate current with no other gate flag)."""
+    from .library_free.gate import Gate
+
+    arm = getattr(args, "gate", "current") or "current"
+    paths = {k: getattr(args, f"gate_{k}", None) for k in ("thresholds", "model", "threshold", "scope_include", "scope_mask",
+                                                           "scope_contigs", "tools")}
+    if arm == "current":
+        given = [k for k, v in paths.items() if v] + [k for k in ("run", "sample", "species", "hashes") if getattr(args, f"gate_{k}", None)]
+        if given:
+            raise ValueError(f"--gate current takes no gate file or name (given: {', '.join('--gate-' + k.replace('_', '-') for k in given)})")
+        return None
+    expected = {}
+    if getattr(args, "gate_hashes", None):
+        d = json.loads(_resolved_cli_path(Path(args.gate_hashes)).read_text(encoding="utf-8"))
+        expected = d.get("files", d) if isinstance(d, dict) else {}
+    return Gate(arm=arm, **{k: (_resolved_cli_path(Path(v)) if v else None) for k, v in paths.items()},
+                run=args.gate_run or "", sample=args.gate_sample or "", species=args.gate_species or "", expected=expected,
+                workers=max(1, int(getattr(args, "workers", 1) or 1)))
 
 
 def _tier_resident_paths(args: argparse.Namespace) -> tuple[Path, Path]:
