@@ -47,6 +47,7 @@ FAMILY_CALLS = "library_free_family_calls.tsv"
 ADDED = "calls.library_free.tsv"
 COMBINED = "calls.combined.tsv"
 SUMMARY = "library_free_summary.json"
+GATE_DECISIONS = "library_free_gate_decisions.tsv"
 PIECES_READONLY_ENV = "EVITEA_PIECES_READONLY"
 STOP_MIN_DEFAULT = 3   # _p4_lib.STOP_MIN: the extension goes on while the best letter has at least this many reads
 PIECE_SCHEMA = "evitea.library_free.piece.v2"
@@ -493,7 +494,7 @@ def run_library_free(*, run_dir: Path, reference, msbwt_index: Path | None, outp
                      single_copy="auto", het_guard="on", tsd_skip=None, workers: int = 1, counter: str = "fast",
                      reference_cache: Path | None = None, extension_stop_min: int = STOP_MIN_DEFAULT,
                      extension_stop_min_depth_cut: float | None = None, weak_site_pass: bool = False,
-                     weak_site_allele_depth_cut: float | None = None, floor1_addon: bool = False) -> dict:
+                     weak_site_allele_depth_cut: float | None = None, floor1_addon: bool = False, gate=None) -> dict:
     """``resident_filter`` (``resident_filter.OwnFamilyCopyFilter``): drop the library calls inside a reference copy of their own
     family from ``calls.combined.tsv`` and ``calls.combined.vcf`` only.  Detection and assembly read the unfiltered
     ``calls.native.tsv`` of ``run_dir``, so the family calls and the added calls do not depend on it; ``None``: no filter.
@@ -513,7 +514,9 @@ def run_library_free(*, run_dir: Path, reference, msbwt_index: Path | None, outp
     not part of the identity of a saved piece.
     ``floor1_addon`` (default off; needs ``weak_site_pass``): when the weak-site pass's allele depth is at or under its cut, a second
     step with the extension floor at 1 runs into ``<output>/floor1_addon/`` (work folder ``<work>/floor1_addon``, always a scan) and its
-    LIBRARY_FREE rows more than 500 bp from every main row are added to the main output (``floor1_addon.py``)."""
+    LIBRARY_FREE rows more than 500 bp from every main row are added to the main output (``floor1_addon.py``).
+    ``gate`` (``gate.Gate``; None or arm current: no gate, nothing changes): the no-TSD step of ``gate.py`` in the main view; it
+    writes ``library_free_gate_decisions.tsv`` and the summary's ``gate`` entry. The merge view runs without it."""
 
     from ..breakpoints.runtime import read_fasta
     from ..pipeline import prepare_output_directory
@@ -523,6 +526,11 @@ def run_library_free(*, run_dir: Path, reference, msbwt_index: Path | None, outp
     if floor1_addon and not weak_site_pass:
         raise InputContractError("--floor1-addon needs --weak-site-pass (and --weak-site-allele-depth-cut): the add-on runs when the "
                                  "weak-site pass's allele depth is at or under its cut")
+    gate_check = None
+    if gate is not None and gate.on:
+        gate_check = gate.check()
+        if floor1_addon:
+            raise InputContractError("--gate is not run in the floor-1 add-on: give one of --gate and --floor1-addon")
     if floor1_addon and msbwt_index is None:
         raise InputContractError("--floor1-addon scans again (the add-on is a second library-free step) and needs an msBWT index")
     addon_arguments = dict(
@@ -619,7 +627,8 @@ def run_library_free(*, run_dir: Path, reference, msbwt_index: Path | None, outp
     for out_dir, first_tables, view_opts, view_info in views:
         result = _assemble_and_write(out_dir, first_tables, tables.get("second"), view_opts, view_info, single_copy=decision,
                                      het_guard=guard, tsd_skip=skip, speed=speed if summary is None else None,
-                                     weak_site=weak if summary is None else None, **common)
+                                     weak_site=weak if summary is None else None,
+                                     gate=(gate, gate_check, reference_fasta) if summary is None and gate_check is not None else None, **common)
         if summary is None:
             summary = result
             if decision is not None:
@@ -717,7 +726,7 @@ def _merge_view_info(info: dict) -> dict:
 def _assemble_and_write(output: Path, first_tables, second_tables, opts: Options, info: dict, *, native, native_rows, sample_id,
                         reference, genome, copies, genome_bp, rule_c, run_dir, command_line, source_identity, repeat_map,
                         repeat_annotation, say, started, resident_filter=None, single_copy=None, het_guard=None, tsd_skip=None,
-                        speed=None, weak_site=None) -> dict:
+                        speed=None, weak_site=None, gate=None) -> dict:
     """Family calls of one set of rules from the detection tables, and the files of ``library-free`` in ``output``."""
     from . import assemble as AS
     from . import calling as CL
@@ -734,8 +743,14 @@ def _assemble_and_write(output: Path, first_tables, second_tables, opts: Options
     second = (D.parse_places(second_tables[0]), D.parse_segments(second_tables[1])) if second_tables is not None else None
     c_started = time.time()
     index = CL.CallIndex.from_native(native_rows)
+    bound = None
+    if gate is not None:
+        gate_obj, gate_check, reference_fasta = gate
+        bound = gate_obj.bind(places=output / PLACES, segments=output / SEGMENTS, reference=reference_fasta,
+                              second_places=output / SECOND_PLACES if second_tables is not None else None,
+                              second_segments=output / SECOND_SEGMENTS if second_tables is not None else None)
     rows, assembly = AS.assemble(first, second, index, opts, identity_filter=rule_c, reference=genome, copies=copies, genome_bp=genome_bp,
-                                 single_copy=single_copy, het_guard=het_guard, tsd_skip=tsd_skip)
+                                 single_copy=single_copy, het_guard=het_guard, tsd_skip=tsd_skip, gate=bound)
     c_seconds = round(time.time() - c_started, 1)
     from . import tsd_skip as TS
 
@@ -768,6 +783,14 @@ def _assemble_and_write(output: Path, first_tables, second_tables, opts: Options
     names = [PLACES, SEGMENTS, FAMILY_CALLS, ADDED, COMBINED, V.COMBINED_VCF_OUTPUT] + ([SECOND_PLACES, SECOND_SEGMENTS] if second is not None else [])
     if resident is not None:
         names.append(RESIDENT_DROPPED_OUTPUT)
+    if bound is not None:
+        from . import gate as GT
+
+        write_bytes(output / GATE_DECISIONS, GT.decisions_tsv_bytes(bound.decisions))
+        names.append(GATE_DECISIONS)
+        assembly["gate"].update(gate_check)
+        g = assembly["gate"]
+        say(f"library-free: no-TSD gate {g['arm']}: {g['admitted']} of {g['gate_rows']} gate rows admitted ({g['seconds']} s)")
     summary = {
         "sample_id": sample_id,
         "source_run": str(run_dir),
@@ -790,6 +813,8 @@ def _assemble_and_write(output: Path, first_tables, second_tables, opts: Options
     }
     if speed:
         summary["speed"] = speed
+    if bound is not None:
+        summary["gate"] = assembly["gate"]
     if weak_info is not None:
         summary["weak_site_pass"] = weak_info
     if resident is not None:

@@ -33,6 +33,10 @@ judged by the other statuses as if the filter were off. The filter candidates th
 Local heterozygous guard (``het_guard.py``): after the single-copy rule, a call that would be added with e above HOM_MAX is
 DROPPED_HOM_REGION when fewer than a quarter of the 10 confirmed places nearest to it are heterozygous-looking. The confirmed places
 are taken before the single-copy rule and the guard act, so neither drop changes them.
+
+No-TSD gate (``gate.py``, off unless given): after the statuses above, a DROPPED_RULE_C call that passes the one-site check and that the
+gate admits skips the family-identity filter and meets the later statuses (NEAR_EVITEA, DROPPED_CHECK, the resident-copy test, the
+single-copy rule, the guard). The guard's confirmed places leave out the admitted calls.
 """
 
 from __future__ import annotations
@@ -251,11 +255,12 @@ def _trusted_identity_filter(second: _Pass, trusted: list[int], priority: bool, 
 
 
 def assemble(first, second, index: CL.CallIndex, opts: Options, *, identity_filter: bool, reference=None, copies=None, genome_bp: int = 0,
-             aligner: Callable | None = None, single_copy=None, het_guard=None, tsd_skip=None):
+             aligner: Callable | None = None, single_copy=None, het_guard=None, tsd_skip=None, gate=None):
     """(rows, summary). ``first`` / ``second`` = (places rows, segments dict) of each pass (``second`` None without a haplotype
     scan); ``reference`` = dict contig -> sequence (needed for the check); ``copies`` = ``resident.CopyIndex`` (None: no
     resident-copy test); ``genome_bp`` = bases of the reference (the TE share's denominator); ``single_copy`` =
-    ``single_copy.Decision`` (None: no single-copy rule); ``het_guard`` = ``het_guard.Guard`` (None: no local heterozygous guard); ``tsd_skip`` = ``tsd_skip.Skip`` (None: the filter alone)."""
+    ``single_copy.Decision`` (None: no single-copy rule); ``het_guard`` = ``het_guard.Guard`` (None: no local heterozygous guard); ``tsd_skip`` = ``tsd_skip.Skip`` (None: the filter alone); ``gate`` = a bound ``gate.Gate`` (None or arm current:
+    no gate)."""
     scope = opts.check_scope
     if second is not None and scope == "none":
         raise InputContractError("the haplotype scan joins calls through the one-site check; use --check-scope path-dropped or "
@@ -355,6 +360,42 @@ def assemble(first, second, index: CL.CallIndex, opts: Options, *, identity_filt
                 hstatus[i] = "NEAR_EVITEA"
             else:
                 hstatus[i] = "ADDED"
+    # no-TSD gate: admitted DROPPED_RULE_C calls skip the family-identity filter
+    admitted_first: set = set()
+    gate_status: dict = {}
+    if gate is not None and gate.on:
+        if not skip_on:
+            raise InputContractError("the no-TSD gate needs the family-identity filter, the one-site check and the TSD skip on "
+                                     "(the check of the filter's candidates is measured only then)")
+        fam_index: dict = {}
+        for pa, st in ((F, status), (H, hstatus)):
+            if pa is None:
+                continue
+            for i in pa.calls:
+                p = pa.places[i]
+                key = (pa.scan, p["chrom"], str(int(p["bL"])), p["cluster"])
+                if key in fam_index:
+                    raise InputContractError(f"the no-TSD gate: family call {key} twice")
+                chk = pa.check.get(i)
+                fam_index[key] = dict(status=st[i], c=CL._cell(_identity_filter_of(pa, i)[0][0]), check="" if chk is None else str(chk),
+                                      e=CL._cell(pa.e[i]))
+        admitted, summary["gate"] = gate.decide(fam_index, c_priority=opts.first_pass_priority, c_min=minimum)
+        for pa, st in ((F, status), (H, hstatus)):
+            if pa is None:
+                continue
+            for i in pa.calls:
+                p = pa.places[i]
+                key = (pa.scan, p["chrom"], int(p["bL"]), p["cluster"])
+                if key not in admitted:
+                    continue
+                if st[i] != "DROPPED_RULE_C":
+                    raise InputContractError(f"the no-TSD gate admitted {key}, whose status is {st[i]}")
+                if pa.scan == "first":
+                    st[i] = _first_status(pa, i, opts, False, scope)
+                    admitted_first.add(i)
+                else:
+                    st[i] = "NEAR_EVITEA" if pa.near[i] else "ADDED"
+                gate_status[key] = (pa, st, i)
     # resident-copy test on the calls that would be added
     inside_info: dict = {}
     if opts.resident_guard != "off" and copies is not None:
@@ -381,7 +422,7 @@ def assemble(first, second, index: CL.CallIndex, opts: Options, *, identity_filt
         from . import het_guard as HG
 
         guard_items = [(F.places[i]["chrom"], int(F.places[i]["bL"]), F.e[i] > HG.HOM_MAX) for i in F.calls
-                       if HG.confirmed(F.scan, status[i], F.places[i], F.e[i])]
+                       if i not in admitted_first and HG.confirmed(F.scan, status[i], F.places[i], F.e[i])]
     # single-copy contigs, on the calls that would be added
     if single_copy is not None:
         from . import single_copy as SC
@@ -409,7 +450,20 @@ def assemble(first, second, index: CL.CallIndex, opts: Options, *, identity_filt
             extra = {} if ins is None else dict(inside_copy=str(int(ins[0])), family_inside=f"{ins[1]:.4f}")
             rows.append(_row(pa, i, st[i], extra))
     summary["statuses"] = {s: dict(sorted(_count([r for r in rows if r.scan == s]).items())) for s in ("first", "second")}
+    if gate_status:
+        for d in gate.decisions:
+            if d["key"] in gate_status:
+                pa, st, i = gate_status[d["key"]]
+                d["status"] = st[i]
+        summary["gate"]["admitted_statuses"] = dict(sorted(_count_values(d["status"] for d in gate.decisions if d["admit"]).items()))
     return tuple(rows), summary
+
+
+def _count_values(values):
+    out = defaultdict(int)
+    for v in values:
+        out[v] += 1
+    return out
 
 
 def _count(rows):
